@@ -738,17 +738,6 @@ button {
   animation: mascot-float 3.8s ease-in-out infinite;
 }
 
-.brain-halo {
-  fill: none;
-  stroke: var(--violet);
-  stroke-width: 0.9;
-  stroke-dasharray: 2 5;
-  opacity: 0.38;
-  transform-box: fill-box;
-  transform-origin: center;
-  animation: brain-halo-spin 24s linear infinite;
-}
-
 .brain-lobe {
   fill: rgba(8, 13, 22, 0.95);
   stroke: var(--cyan);
@@ -1210,11 +1199,6 @@ button {
   animation-duration: 2.4s;
 }
 
-.ask-panel.busy .brain-halo {
-  animation-duration: 7s;
-  opacity: 0.6;
-}
-
 .ask-panel.busy .mascot-svg {
   animation-duration: 1.6s;
 }
@@ -1254,16 +1238,7 @@ button {
   }
 }
 
-@keyframes brain-halo-spin {
-  from {
-    transform: rotate(0deg);
-  }
-  to {
-    transform: rotate(360deg);
-  }
-}
-
-@keyframes ask-pulse {
+@keyframes@keyframes ask-pulse {
   0%,
   100% {
     opacity: 0.25;
@@ -1353,7 +1328,6 @@ button {
   }
 
   .mascot-svg,
-  .brain-halo,
   .brain-dendrite,
   .neuron,
   .ask-thinking .dot {
