@@ -12,7 +12,6 @@ Memory Bank captures conversations from a custom ESP32 microphone array, transcr
 them locally, and indexes each recording with a local language model. The archive is
 plain Markdown: there is no cloud service, database, embedding index, or vector store.
 
-> Repository: [RakiDelmoro/memory-bank](https://github.com/RakiDelmoro/memory-bank)  
 > Firmware: [RakiDelmoro/conversation-recorder](https://github.com/RakiDelmoro/conversation-recorder)
 
 ## How it works
