@@ -22,7 +22,7 @@ mkdirSync(FRAME_DIR, { recursive: true });
 const svg = readFileSync(join(ROOT, "assets", "logo.svg"), "utf8");
 const animation = `
   html, body { margin: 0; width: 100%; height: 100%; overflow: hidden; background: transparent; }
-  svg { display: block; width: 160px; height: 160px; overflow: visible; animation: mascot-float 4s ease-in-out infinite; }
+  svg { display: block; width: 240px; height: 240px; overflow: visible; animation: mascot-float 4s ease-in-out infinite; }
   .brain-dendrite { animation: dendrite-flow 4s linear infinite; }
   .neuron { transform-box: fill-box; transform-origin: center; animation: neuron-pulse 2s ease-in-out infinite; }
   .neuron.d1 { animation-delay: -0.1s; }
@@ -39,7 +39,7 @@ const html = `<!doctype html><html><head><style>${animation}</style></head><body
 
 const browser = await chromium.launch({ headless: true });
 const context = await browser.newContext({
-  viewport: { width: 160, height: 160 },
+  viewport: { width: 240, height: 240 },
   deviceScaleFactor: 1,
   reducedMotion: "no-preference",
 });
