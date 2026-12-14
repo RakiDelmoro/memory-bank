@@ -33,3 +33,7 @@ speaker_a.flac
 node_modules/
 web/dist/
 .env
+
+# generated stress artifacts
+stress-shots/
+image.png

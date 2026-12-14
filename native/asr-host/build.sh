@@ -3,18 +3,18 @@
 #
 #   native/asr-host/build.sh [BUILD_DIR] [OUT]
 #
-# Defaults to the CPU-only tree the devcontainer image provides. The host
-# links libtranscribe statically, so the result has no runtime dependency on
+# Defaults to the tree the devcontainer image builds (CUDA). The host links
+# libtranscribe statically, so the result has no runtime dependency on
 # transcribe.cpp or CUDA.
 set -euo pipefail
 
-BUILD_DIR="${1:-/opt/transcribe.cpp/build-cpu}"
+BUILD_DIR="${1:-/opt/transcribe.cpp/build}"
 OUT="${2:-/opt/asr-host/repartee-asr-host}"
 ROOT="$(cd -- "$(dirname -- "$0")/../.." && pwd)"
 
 if [ ! -f "$BUILD_DIR/src/libtranscribe.a" ]; then
   echo "error: no libtranscribe.a under $BUILD_DIR" >&2
-  echo "configure transcribe.cpp first: cmake -S /opt/transcribe.cpp -B $BUILD_DIR -DTRANSCRIBE_CUDA=OFF" >&2
+  echo "configure transcribe.cpp first: cmake -S /opt/transcribe.cpp -B $BUILD_DIR -DTRANSCRIBE_CUDA=ON" >&2
   exit 1
 fi
 

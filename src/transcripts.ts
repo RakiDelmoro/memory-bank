@@ -1,14 +1,13 @@
 /**
  * Transcript store: the durable output of speech-to-text.
  *
- * Transcribing is the expensive stage — roughly 2x realtime on CPU for a
- * recording — while summarising and key extraction cost two LLM calls and a
- * few seconds. Keeping the transcript as its own artifact means the cheap
- * stage can be re-run freely: a new summary prompt or key extractor no longer
- * pays for a re-transcription.
+ * Transcribing is the expensive stage, while summarising and key extraction
+ * cost two LLM calls and a few seconds. Keeping the transcript as its own
+ * artifact means the cheap stage can be re-run freely: a new summary prompt
+ * or key extractor no longer pays for a re-transcription.
  *
- * It also preserves the per-word timings the ASR model reports, which are
- * computed today and then discarded.
+ * The schema carries word timings for transcripts made by models that emit
+ * them; Qwen3-ASR emits none, so new transcripts store an empty list.
  */
 
 import {
@@ -19,7 +18,7 @@ import {
   renameSync,
   writeFileSync,
 } from "node:fs";
-import { basename, dirname, join } from "node:path";
+import { dirname, join } from "node:path";
 
 import { config } from "./config.ts";
 import { logger } from "./log.ts";
@@ -41,7 +40,7 @@ export interface StoredTranscript {
   transcript: Transcript;
 }
 
-export function transcriptsDir(): string {
+function transcriptsDir(): string {
   // Read at call time, not module load: tests point this at a temp directory,
   // and a module-level constant would already hold the real path.
   return process.env.REPARTEE_TRANSCRIPTS ?? join(config.dataDir, "transcripts");
@@ -51,14 +50,10 @@ export function transcriptsDir(): string {
  * Where a recording's transcript lives. The day folder mirrors the recording's
  * own date, so the tree stays browsable next to `data/recordings/`.
  */
-export function pathFor(id: string, startedAt: string | null): string {
+function pathFor(id: string, startedAt: string | null): string {
   const day = startedAt?.slice(0, 10);
   const folder = day && /^\d{4}-\d{2}-\d{2}$/.test(day) ? day : "unknown";
   return join(transcriptsDir(), folder, `${id}.json`);
-}
-
-export function exists(id: string, startedAt: string | null): boolean {
-  return existsSync(pathFor(id, startedAt));
 }
 
 /** Every transcript path under the store, oldest folder name first. */
@@ -101,9 +96,4 @@ export function write(stored: StoredTranscript): string {
   renameSync(tmp, path);
   log.debug(`wrote ${path}`);
   return path;
-}
-
-/** The id a recording maps to: its filename without the extension. */
-export function idFor(audioPath: string): string {
-  return basename(audioPath).replace(/\.[^.]+$/, "");
 }

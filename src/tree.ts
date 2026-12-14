@@ -27,6 +27,13 @@ export interface TreeNode {
   id: string;
   /** Human label shown to the model. */
   label: string;
+  /** Conversation card: empty on month and day nodes. */
+  title: string | null;
+  gist: string;
+  topics: string[];
+  entities: string[];
+  decisions: string[];
+  questions: string[];
   /** Keys covering this node's whole subtree, frequency-pruned. */
   keys: string[];
   /** Summary text; empty for a month or day that holds no summary of its own. */
@@ -173,9 +180,16 @@ export function buildTree(
       const dayCounts = new Map<string, number>();
       const leafIds: string[] = [];
       for (const entry of list) {
+        const title = entry.title?.trim() || entry.id;
         nodes.set(entry.id, {
           id: entry.id,
-          label: `${entry.id} (${day}, ${entry.durationS?.toFixed(0) ?? "?"} s)`,
+          label: `${title} (${day}, ${entry.durationS?.toFixed(0) ?? "?"} s)`,
+          title: entry.title,
+          gist: entry.gist,
+          topics: entry.topics,
+          entities: entry.entities,
+          decisions: entry.decisions,
+          questions: entry.questions,
           keys: entry.keys,
           summary: entry.summary,
           children: [],
@@ -186,11 +200,22 @@ export function buildTree(
         addKeys(counts, entry.keys);
       }
       const dayKeys = rollUpKeys(dayCounts, prune.day);
+      const daySummary = list
+        .map((entry) => entry.title?.trim() || entry.id)
+        .filter(Boolean)
+        .slice(0, 6)
+        .join("; ");
       nodes.set(day, {
         id: day,
         label: `${day} (${list.length} conversation${list.length === 1 ? "" : "s"})`,
+        title: null,
+        gist: "",
+        topics: [],
+        entities: [],
+        decisions: [],
+        questions: [],
         keys: dayKeys,
-        summary: "",
+        summary: daySummary,
         children: leafIds,
         conversations: list.length,
       });
@@ -202,6 +227,12 @@ export function buildTree(
     nodes.set(month, {
       id: month,
       label: `${month} (${monthConversations} conversations)`,
+      title: null,
+      gist: "",
+      topics: [],
+      entities: [],
+      decisions: [],
+      questions: [],
       keys: pruned,
       summary: "",
       children: dayIds,
@@ -217,6 +248,12 @@ export function buildTree(
   nodes.set("root", {
     id: "root",
     label: `knowledge base (${total} conversation${total === 1 ? "" : "s"})`,
+    title: null,
+    gist: "",
+    topics: [],
+    entities: [],
+    decisions: [],
+    questions: [],
     keys: rollUpKeys(monthKeys, pruneThreshold(prune.month, total)),
     summary: "",
     children: monthChildren,
@@ -229,8 +266,13 @@ export function buildTree(
 export function estimateTokens(nodes: TreeNode[]): number {
   let chars = 0;
   for (const node of nodes) {
-    chars += node.id.length + node.label.length + node.summary.length;
+    chars += node.label.length + node.gist.length;
+    if (!node.gist) chars += node.summary.length;
     for (const key of node.keys) chars += key.length + 2;
+    for (const value of node.topics) chars += value.length + 2;
+    for (const value of node.entities) chars += value.length + 2;
+    for (const value of node.decisions) chars += value.length + 2;
+    for (const value of node.questions) chars += value.length + 2;
   }
   return Math.ceil(chars / 4);
 }
@@ -371,13 +413,21 @@ export async function navigate(
   };
 }
 
-/** Prompt text listing nodes for the navigator, cheapest useful form. */
+/** Prompt text listing nodes for the navigator, compact index-card form. */
 export function formatNodes(nodes: TreeNode[]): string {
   return nodes
     .map((node, index) => {
-      const keys = node.keys.length ? node.keys.join(", ") : "(no keys)";
-      const summary = node.summary ? `\n   summary: ${node.summary}` : "";
-      return `[${index + 1}] ${node.id} — ${node.label}\n   keys: ${keys}${summary}`;
+      const lines = [`[${index + 1}] ${node.label}`];
+      if (node.gist) lines.push(`   gist: ${node.gist}`);
+      if (node.topics.length) lines.push(`   topics: ${node.topics.join(", ")}`);
+      if (node.entities.length) lines.push(`   entities: ${node.entities.join(", ")}`);
+      if (node.decisions.length) lines.push(`   decisions: ${node.decisions.join(" | ")}`);
+      if (node.questions.length) lines.push(`   questions: ${node.questions.join(" | ")}`);
+      lines.push(
+        `   keys: ${node.keys.length ? node.keys.join(", ") : "(no keys)"}`,
+      );
+      if (!node.gist && node.summary) lines.push(`   summary: ${node.summary}`);
+      return lines.join("\n");
     })
     .join("\n");
 }

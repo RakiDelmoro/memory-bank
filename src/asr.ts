@@ -8,29 +8,48 @@ import {
   loadAudioFile,
   planChunks,
   sliceSamples,
-  TARGET_RATE,
+  splitAtPause,
 } from "./audio.ts";
 import { config } from "./config.ts";
+import { readLines } from "./lines.ts";
 import { logger } from "./log.ts";
-import type { AudioChunk, Transcript, WordTiming } from "./types.ts";
+import type { AudioChunk, Transcript } from "./types.ts";
 
 const log = logger("asr");
 
 /**
  * The host stops a decode when its output starts looping and reports this for
- * that utterance. The text it returns is missing whatever followed the loop,
- * so it must never be stored as a transcript.
+ * that utterance. Whatever the audio said after the loop was never decoded, so
+ * the chunk is split and decoded again rather than stored as it is.
  */
 const REPETITION_ERROR = "output repetition";
 
 /** Matches what the host writes for an utterance whose decode was cut short. */
 const TRUNCATED_ERROR = "output truncated";
 
-interface HostWord {
-  t0: number;
-  t1: number;
-  text: string;
-}
+/**
+ * Shortest piece a failed chunk is split into. Qwen3-ASR has a repetition
+ * guard, but a decode can still run to the context budget; halving the chunk
+ * gives the decoder less to say, and bounds what a piece that still fails can
+ * cost: a marked gap of at most this many seconds instead of the recording.
+ */
+const MIN_RETRY_CHUNK_SECONDS = 5;
+
+/**
+ * Most utterances sent to the host in one job. One job is a single batched
+ * decode whose graph grows with the number of utterances; 48 keeps the graph
+ * and its activation memory bounded. A 44-minute recording is about 76 chunks
+ * at the default length, so it runs as two jobs.
+ */
+const MAX_JOB_UTTERANCES = 48;
+
+/**
+ * Longest piece the planner produces unless `REPARTEE_ASR_CHUNK_SECONDS`
+ * overrides it. Qwen3-ASR accepts much longer input; 35 s keeps cuts in
+ * pauses, keeps language detection fine-grained, and limits what one looping
+ * decode can lose.
+ */
+const DEFAULT_CLIP_SECONDS = 35;
 
 interface HostLine {
   event?: "ready" | "done" | "error";
@@ -38,8 +57,24 @@ interface HostLine {
   file?: string;
   text?: string;
   error?: string | null;
-  /** Per-word timings in ms, relative to the chunk. Absent on older models. */
-  words?: HostWord[];
+  /**
+   * BCP-47 code the model detected for this utterance. Empty when a language
+   * hint was supplied or the family reports no detection.
+   */
+  language?: string;
+}
+
+/** One span of the recording, or the halves it was split into. */
+interface Piece {
+  span: AudioChunk;
+  text?: string;
+  /** The model decoded the span, but its language was not accepted. */
+  ignored?: boolean;
+  parts?: Piece[];
+}
+
+function spanLabel(span: AudioChunk): string {
+  return `${span.startS.toFixed(1)}–${span.endS.toFixed(1)} s`;
 }
 
 export class AsrUnavailableError extends Error {
@@ -50,14 +85,33 @@ export class AsrUnavailableError extends Error {
 }
 
 /**
+ * A recording whose speech is not in the required language. The worker discards
+ * the recording files rather than admitting it to the archive: nothing failed
+ * and non-English audio is not wanted.
+ */
+export class NonEnglishError extends Error {
+  readonly detected: string[];
+
+  constructor(recording: string, detected: string[]) {
+    const seen = [...new Set(detected)].sort();
+    super(
+      `${recording}: no speech in the required language` +
+        (seen.length ? ` (detected ${seen.join(", ")})` : ""),
+    );
+    this.name = "NonEnglishError";
+    this.detected = seen;
+  }
+}
+
+/**
  * Resident speech-to-text process.
  *
  * transcribe-cli loads the model, transcribes, and exits, so every recording
- * pays an 11 s model load. This keeps one long-lived CPU process with the
- * model loaded and feeds it jobs over stdin, so the load happens once.
+ * pays the model load. This keeps one long-lived process with the model loaded
+ * and feeds it jobs over stdin, so the load happens once per process.
  *
- * CPU only on purpose: the GPU belongs to the language models, so a recording
- * being transcribed never competes with an in-flight query.
+ * The backend is the caller's choice: CUDA is fast, but on a small card the
+ * caller may unload the language model first or run the ASR host on the CPU.
  */
 class AsrHost {
   private process: Bun.Subprocess | null = null;
@@ -77,14 +131,8 @@ class AsrHost {
     private readonly language: string,
     private readonly threads: number,
     private readonly timeoutMs: number,
-    private readonly style: string,
     private readonly backend: string,
   ) {}
-
-  /** True when the host binary and model file are both present. */
-  available(): boolean {
-    return existsSync(this.binary) && existsSync(this.model);
-  }
 
   private async ensureStarted(): Promise<void> {
     if (this.stopped) {
@@ -106,7 +154,6 @@ class AsrHost {
         "--language",
         this.language,
       ];
-      if (this.style) args.push("--style", this.style);
       if (this.backend) args.push("--backend", this.backend);
       if (this.threads > 0) args.push("--threads", String(this.threads));
 
@@ -128,8 +175,8 @@ class AsrHost {
         }
       });
 
-      void this.drain(child.stderr, (line) => log.warn(`host: ${line}`));
-      void this.drain(child.stdout, (line) => {
+      void readLines(child.stderr, (line) => log.warn(`host: ${line}`));
+      void readLines(child.stdout, (line) => {
         this.lines.push(line);
         this.waiter?.();
         this.waiter = null;
@@ -157,32 +204,6 @@ class AsrHost {
     });
 
     return this.ready;
-  }
-
-  private async drain(
-    stream: ReadableStream<Uint8Array>,
-    onLine: (line: string) => void,
-  ): Promise<void> {
-    const reader = stream.getReader();
-    const decoder = new TextDecoder();
-    let text = "";
-    try {
-      for (;;) {
-        const { done, value } = await reader.read();
-        if (done) break;
-        text += decoder.decode(value, { stream: true });
-        let newline = text.indexOf("\n");
-        while (newline >= 0) {
-          const line = text.slice(0, newline);
-          text = text.slice(newline + 1);
-          if (line.trim()) onLine(line);
-          newline = text.indexOf("\n");
-        }
-      }
-    } catch {
-      // The stream closes when the process exits; the exit handler reports it.
-    }
-    if (text.trim()) onLine(text);
   }
 
   private async nextLine(): Promise<string> {
@@ -334,16 +355,22 @@ export function trimTail(
  *
  * Audio is cut into pause-aligned chunks and every chunk of a recording is
  * decoded by one batch run, so the model is loaded once per process instead of
- * once per recording.
+ * once per recording. When auto-detection is active and a required language is
+ * set, only chunks the model tags with that language are kept; the others are
+ * reported as ignored spans.
  */
-export class CohereTranscriber {
+export class AsrTranscriber {
   readonly binary: string;
   readonly model: string;
   readonly language: string;
+  readonly requireLanguage: string;
+  /** Set only to override the default chunk length; 0 means "use the default". */
+  readonly chunkSecondsOverride: number;
   readonly chunkSeconds: number;
+  /** True when the model is asked to detect the language of each chunk. */
+  private readonly autoDetect: boolean;
   readonly timeoutMs: number;
   readonly threads: number;
-  readonly style: string;
   readonly backend: string;
   readonly trimSeconds: number;
   private readonly host: AsrHost;
@@ -353,21 +380,30 @@ export class CohereTranscriber {
       binary?: string;
       model?: string;
       language?: string;
+      requireLanguage?: string;
       chunkSeconds?: number;
       timeoutMs?: number;
       threads?: number;
-      style?: string;
       backend?: string;
       trimSeconds?: number;
     } = {},
   ) {
     this.binary = options.binary ?? config.asrBinary;
     this.model = options.model ?? config.asrModel;
-    this.language = options.language ?? config.asrLanguage;
-    this.chunkSeconds = options.chunkSeconds ?? config.asrChunkSeconds;
+    this.language = (options.language ?? config.asrLanguage).trim().toLowerCase();
+    this.requireLanguage = (
+      options.requireLanguage ?? config.asrRequireLanguage
+    )
+      .trim()
+      .toLowerCase();
+    this.chunkSecondsOverride = options.chunkSeconds ?? config.asrChunkSeconds;
+    this.chunkSeconds =
+      this.chunkSecondsOverride > 0
+        ? this.chunkSecondsOverride
+        : DEFAULT_CLIP_SECONDS;
+    this.autoDetect = this.language === "" || this.language === "auto";
     this.timeoutMs = options.timeoutMs ?? config.asrTimeoutMs;
     this.threads = options.threads ?? config.asrThreads;
-    this.style = options.style ?? config.asrStyle;
     this.backend = options.backend ?? config.asrBackend;
     this.trimSeconds = options.trimSeconds ?? config.asrTrimTailSeconds;
     this.host = new AsrHost(
@@ -376,14 +412,8 @@ export class CohereTranscriber {
       this.language,
       this.threads,
       this.timeoutMs,
-      this.style,
       this.backend,
     );
-  }
-
-  /** True when the host binary and model file are both present. */
-  available(): boolean {
-    return this.host.available();
   }
 
   /** Release the resident model. Used by one-shot commands and tests. */
@@ -407,74 +437,159 @@ export class CohereTranscriber {
     const samples = trimTail(loaded.samples, loaded.sampleRate, this.trimSeconds);
     const keptS = samples.length / loaded.sampleRate;
     const sampleRate = loaded.sampleRate;
-    const chunks = planChunks(samples, sampleRate, this.chunkSeconds);
+    const clipSeconds = this.chunkSeconds;
+    const chunks = planChunks(samples, sampleRate, clipSeconds);
     log.info(
       `${path}: ${durationS.toFixed(2)} s` +
         (keptS < durationS ? `, transcribing ${keptS.toFixed(2)} s` : "") +
-        `, ${chunks.length} chunk(s) of <=${this.chunkSeconds} s`,
+        `, ${chunks.length} chunk(s) of <=${clipSeconds} s`,
     );
 
     const dir = mkdtempSync(join(tmpdir(), "repartee-asr-"));
     try {
-      const files: string[] = [];
-      const counts: number[] = [];
-      for (const [index, chunk] of chunks.entries()) {
-        const pcm = sliceSamples(samples, chunk, sampleRate);
-        const file = join(dir, `${String(index).padStart(4, "0")}.f32`);
-        // The host reads raw float32; no WAV header to parse per utterance.
-        writeFileSync(file, new Float32Array(pcm));
-        files.push(file);
-        counts.push(pcm.length);
+      const roots: Piece[] = chunks.map((span) => ({ span }));
+      // The host serves one batch at a time, so a failed span's halves are
+      // decoded in their own job rather than spliced into a later one. A long
+      // recording is sent as several jobs, because the batched decode's graph
+      // grows with the number of utterances.
+      let pending = roots;
+      let batch = 0;
+      let acceptedLanguage = "";
+      const detectedLanguages: string[] = [];
+
+      while (pending.length) {
+        const retry: Piece[] = [];
+        for (let start = 0; start < pending.length; start += MAX_JOB_UTTERANCES) {
+          const group = pending.slice(start, start + MAX_JOB_UTTERANCES);
+          const files: string[] = [];
+          const counts: number[] = [];
+          for (const [index, piece] of group.entries()) {
+            const pcm = sliceSamples(samples, piece.span, sampleRate);
+            const file = join(dir, `${batch}-${String(index).padStart(4, "0")}.f32`);
+            // The host reads raw float32; no WAV header to parse per utterance.
+            writeFileSync(file, new Float32Array(pcm));
+            files.push(file);
+            counts.push(pcm.length);
+          }
+          batch += 1;
+
+          const rows = await this.host.transcribeFiles(files, counts);
+          if (rows.length !== group.length) {
+            throw new Error(
+              `${path}: ASR host returned ${rows.length} rows for ${group.length} chunks`,
+            );
+          }
+
+          for (const [index, row] of rows.entries()) {
+            const piece = group[index]!;
+            if (!row.error) {
+              const text = cleanText(row.text ?? "");
+              const detected = (row.language ?? "").trim().toLowerCase();
+              if (detected) detectedLanguages.push(detected);
+
+              if (text && this.requireLanguage && this.autoDetect) {
+                if (detected !== this.requireLanguage) {
+                  log.warn(
+                    `${path}: ${spanLabel(piece.span)} detected ` +
+                      `${detected || "no language"}, not ${this.requireLanguage}; ` +
+                      "ignoring this span",
+                  );
+                  piece.ignored = true;
+                  continue;
+                }
+              }
+
+              piece.text = text;
+              if (text && !acceptedLanguage) {
+                acceptedLanguage = this.autoDetect ? detected : this.language;
+              }
+              continue;
+            }
+            const split =
+              row.error.includes(REPETITION_ERROR) ||
+              row.error.includes(TRUNCATED_ERROR);
+            const lengthS = piece.span.endS - piece.span.startS;
+            if (!split) {
+              throw new Error(
+                `${path}: chunk ${spanLabel(piece.span)} failed: ${row.error}`,
+              );
+            }
+            if (lengthS <= MIN_RETRY_CHUNK_SECONDS) {
+              // Smallest piece the split allows. Its text is missing whatever
+              // followed the loop, so it is dropped rather than stored, and the
+              // gap is reported — a recording is never lost to one bad span.
+              log.warn(
+                `${path}: ${spanLabel(piece.span)} still ${row.error.split(":")[0]} at ` +
+                  `${lengthS.toFixed(1)} s; leaving this span out of the transcript`,
+              );
+              piece.parts = [];
+              continue;
+            }
+            log.warn(
+              `${path}: ${spanLabel(piece.span)} ${row.error.split(":")[0]}; ` +
+                `retrying as two shorter spans`,
+            );
+            piece.parts = splitAtPause(samples, sampleRate, piece.span).map((span) => ({
+              span,
+            }));
+            retry.push(...piece.parts);
+          }
+        }
+        pending = retry;
       }
 
-      const rows = await this.host.transcribeFiles(files, counts);
       const pieces: string[] = [];
-      const words: WordTiming[] = [];
-      for (const [index, row] of rows.entries()) {
-        if (row.error) {
-          if (row.error.includes(REPETITION_ERROR)) {
-            throw new Error(
-              `${path}: chunk ${index + 1}/${chunks.length} hit the repetition guard; ` +
-                `transcript would be incomplete`,
-            );
-          }
-          if (row.error.includes(TRUNCATED_ERROR)) {
-            throw new Error(
-              `${path}: chunk ${index + 1}/${chunks.length} was truncated at the ` +
-                `context budget; transcript would be incomplete`,
-            );
-          }
-          throw new Error(
-            `${path}: chunk ${index + 1}/${chunks.length} failed: ${row.error}`,
-          );
+      const gaps: AudioChunk[] = [];
+      const ignored: AudioChunk[] = [];
+      const collect = (piece: Piece): void => {
+        if (piece.ignored) {
+          ignored.push(piece.span);
+          return;
         }
-        const text = cleanText(row.text ?? "");
-        if (text) pieces.push(text);
-        // Word times are relative to the chunk, so shift them into the
-        // recording's own timeline.
-        const offset = chunks[index]?.startS ?? 0;
-        for (const word of row.words ?? []) {
-          const text = word.text.trim();
-          if (!text) continue;
-          words.push({
-            startS: offset + word.t0 / 1000,
-            endS: offset + word.t1 / 1000,
-            text,
-          });
+        if (piece.parts) {
+          if (!piece.parts.length) gaps.push(piece.span);
+          for (const part of piece.parts) collect(part);
+          return;
         }
-      }
-      if (rows.length !== chunks.length) {
-        throw new Error(
-          `${path}: ASR host returned ${rows.length} rows for ${chunks.length} chunks`,
+        if (piece.text) pieces.push(piece.text);
+      };
+      for (const root of roots) collect(root);
+
+      if (gaps.length) {
+        log.warn(
+          `${path}: transcript has ${gaps.length} untranscribed span(s): ` +
+            gaps.map(spanLabel).join(", "),
         );
+      }
+      if (ignored.length) {
+        log.info(
+          `${path}: ignored ${ignored.length} span(s) not in ${this.requireLanguage}: ` +
+            ignored.map(spanLabel).join(", "),
+        );
+      }
+
+      // Every span decoded without a failure and every one was in another
+      // language: this is a non-English recording, not a transcription failure.
+      if (
+        this.requireLanguage &&
+        this.autoDetect &&
+        !pieces.length &&
+        ignored.length &&
+        !gaps.length
+      ) {
+        throw new NonEnglishError(path, detectedLanguages);
       }
 
       return {
         text: pieces.join(" ").trim(),
-        language: config.language,
+        language:
+          acceptedLanguage ||
+          (this.autoDetect ? this.requireLanguage || "unknown" : this.language),
         durationS,
         chunks,
-        words,
+        words: [],
+        gaps,
+        ignored,
         model: this.model,
         elapsedS: (performance.now() - started) / 1000,
       };

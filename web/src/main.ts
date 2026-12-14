@@ -1,37 +1,27 @@
 /**
  * Knowledge-graph view.
  *
- * Two properties matter more than anything else here, because the archive
- * grows without bound:
+ * The graph is bipartite: a conversation, and one node per distinct search key
+ * it mentions. A key that several conversations mention sits between them, so
+ * the graph shows why two conversations are related, not only that they are.
  *
- *   - Layout is computed once on the server, not simulated per frame. An O(n^2)
- *     force simulation is fine at 12 nodes and unusable at 5000.
- *   - Only nodes inside the viewport are drawn, and only labels for the nodes
- *     that are large enough on screen to read. Frame cost tracks what is
- *     visible, not what exists.
+ * Three properties matter, because the archive grows without bound:
+ *
+ *   - Layout is computed once on the server, not simulated per frame.
+ *   - Only nodes inside the viewport are drawn, and only names that fit.
+ *   - Nothing is fetched per frame. The whole graph is one request.
  */
 
-type NeuralNodeData = {
-  id: string;
-  label: string;
-  started_at: string | null;
-  duration_s: number | null;
-  segments: number;
-  summary: string;
-  cluster: number;
-  /** Normalised 0..1 position, assigned server-side. */
-  x: number;
-  y: number;
-};
-
-type NeuralLink = { source: string; target: string; weight: number; kind: string };
-type TopicCluster = { id: number; count: number; label: string };
-type NeuralData = {
-  nodes: NeuralNodeData[];
-  links: NeuralLink[];
-  clusters: TopicCluster[];
-  days: string[];
-};
+import type { NeuralData, NeuralNode, TopicCluster } from "../../src/types.ts";
+import {
+  MAX_LABELS,
+  MAX_LINKS_DRAWN,
+  MAX_NODES_DRAWN,
+  MIN_NODE_RADIUS,
+} from "../../src/brain-layout.ts";
+import {
+  VIEW_BRAIN_OUTLINE,
+} from "../../src/brain.ts";
 
 type Conversation = {
   id: string;
@@ -44,278 +34,1715 @@ type Conversation = {
   audio: string | null;
   status: string;
   summary: string;
+  title: string | null;
+  gist: string;
+  topics: string[];
+  entities: string[];
+  decisions: string[];
+  questions: string[];
   transcript?: string;
   keys?: string[];
 };
 
-type GraphNode = NeuralNodeData & {
+type GraphNode = NeuralNode & {
   /** World-space position, in graph units. */
   wx: number;
   wy: number;
+  /** World-space radius; grows with the number of links. */
   radius: number;
-  clusterLabel: string;
   /** Screen-space, recomputed each frame. */
   sx: number;
   sy: number;
   sr: number;
   visible: boolean;
+  /** Fixed phase so each star twinkles on its own rhythm. */
+  phase: number;
 };
 
-const CLUSTER_COLORS = [
-  "#55e7ff",
-  "#a78bfa",
-  "#6ef2b5",
-  "#ff6b9d",
-  "#ffd166",
-  "#9bb7ff",
-  "#6ee7d8",
-  "#f2c46d",
-];
+type GraphLink = {
+  a: GraphNode;
+  b: GraphNode;
+  phase: number;
+  weight: number;
+  defaultVisible: boolean;
+};
+
+type AskResult = {
+  answer: string;
+  sessions: string[];
+  routes: Array<{ id: string; path: string[]; reasons: string[] }>;
+  considered: string[];
+  rejected: Array<{ id: string; reason: string }>;
+  backtracks: number;
+  exhausted: boolean;
+};
 
 const WORLD = 2000;
-const MIN_SCALE = 0.12;
-const MAX_SCALE = 6;
-/** Past this many visible labels, only the largest are drawn. */
-const LABEL_BUDGET = 60;
-/** Node radius in world units; grows with the square root of key count. */
-const RADIUS_BASE = 16;
-const RADIUS_PER_KEY = 5;
-/** Labels are drawn for any node at least this large on screen. */
-const LABEL_MIN_RADIUS = 5;
+const MIN_SCALE = 0.08;
+const MAX_SCALE = 8;
+/**
+ * A node's size follows its links: radius is base * links^exponent in world
+ * units, with one on-screen floor so a key used by a single conversation still
+ * shows at fit.
+ */
+const NODE_SIZE_BASE = 9.5;
+const NODE_SIZE_EXPONENT = 0.3;
+/** Names are invisible at fit and fade in as you zoom, as in Obsidian. */
+const LABEL_FADE_START = 0.55;
+const LABEL_FADE_END = 1.1;
+/** Viewport kept clear for the brand above and the controls below. */
+const PAD_X = 90;
+const PAD_TOP = 104;
+const PAD_BOTTOM = 96;
 
-const $ = <T extends HTMLElement>(selector: string): T =>
-  document.querySelector(selector) as T;
+// Colour marks a topic cluster and nothing else. Everything unclustered is
+// neutral grey: an unfiled conversation a little lighter than a key used by
+// one conversation, so the two kinds still tell apart by tone.
+const CLUSTER_COLORS = ["#55e7ff", "#a78bfa", "#6ef2b5", "#ff6b9d", "#ffd166", "#9bb7ff"];
+const UNFILED = "#8b929b";
+const KEY_SHARED = "#f2c46d";
+const KEY_SINGLE = "#4a5058";
+// Whatever is not lit collapses to one near-black grey.
+const DIM_NODE = "#1b2129";
+const DIM_LINK = "#131920";
+const LINK = "rgba(150, 160, 172, 0.11)";
+const LINK_RELATED = "rgba(170, 180, 192, 0.13)";
+const LINK_LIT = "rgba(224, 236, 248, 0.15)";
+/** Default graph shows only the strongest fifth of the links by weight. */
+const LINK_DEFAULT_FRACTION = 0.2;
+/** A label farther than this from its node gets a leader line. */
+const LABEL_LEADER_DISTANCE = 24;
+/** Brain occupies about this share of the free viewport height. */
+const BRAIN_VIEW_SHARE = 0.87;
+const SERIF = '"Iowan Old Style", "Palatino Linotype", Palatino, Georgia, "Times New Roman", serif';
+const MONO = 'ui-monospace, "SFMono-Regular", Menlo, Consolas, monospace';
+const REDUCED_MOTION =
+  typeof matchMedia === "function" && matchMedia("(prefers-reduced-motion: reduce)").matches;
+const startedAt = performance.now();
 
-const canvas = $<HTMLCanvasElement>("#neural");
+const $ = <T extends HTMLElement>(id: string): T =>
+  document.getElementById(id) as T;
+
+const canvas = $<HTMLCanvasElement>("graph");
 const ctx = canvas.getContext("2d")!;
-const status = $<HTMLDivElement>("#status");
-const statusText = $<HTMLSpanElement>("#status-text");
-const graphCount = $<HTMLSpanElement>("#graph-count");
-const tip = $<HTMLDivElement>("#neural-tip");
-const drawer = $<HTMLElement>("#drawer");
-const drawerBody = $<HTMLDivElement>("#drawer-body");
-const clearFocus = $<HTMLButtonElement>("#clear-focus");
+/**
+ * Brain (#2), freesvg.org / publicdomainvectors.org, CC0 1.0.
+ * The source is a top-view brain line drawing (two hemispheres and folds).
+ * It is tinted into the graph's cyan line language at runtime.
+ */
+const brainArt = new Image();
+let brainTint: HTMLCanvasElement | null = null;
+brainArt.onload = () => {
+  const layer = document.createElement("canvas");
+  layer.width = brainArt.naturalWidth;
+  layer.height = brainArt.naturalHeight;
+  const target = layer.getContext("2d")!;
+  target.drawImage(brainArt, 0, 0);
+  const image = target.getImageData(0, 0, layer.width, layer.height);
+  const data = image.data;
+  for (let index = 0; index < data.length; index += 4) {
+    const alpha = data[index + 3]! / 255;
+    const luminance = (data[index]! + data[index + 1]! + data[index + 2]!) / 3;
+    const ink = Math.max(0, 1 - luminance / 255);
+    data[index] = 95;
+    data[index + 1] = 230;
+    data[index + 2] = 255;
+    data[index + 3] = Math.round(255 * alpha * ink * 0.62);
+  }
+  target.putImageData(image, 0, 0);
+  brainTint = layer;
+  scheduleRender();
+};
+brainArt.src = "/brain.png";
+const count = $<HTMLSpanElement>("count");
+const statusDot = $<HTMLSpanElement>("status");
+const statusText = $<HTMLSpanElement>("status-text");
+const tip = $<HTMLDivElement>("tip");
+const panel = $<HTMLElement>("panel");
+const panelBody = $<HTMLDivElement>("panel-body");
+const backdrop = $<HTMLDivElement>("backdrop");
+const askScrim = $<HTMLDivElement>("ask-scrim");
+const askLaunch = $<HTMLButtonElement>("ask-launch");
+const askPanel = $<HTMLElement>("ask-panel");
+const askClose = $<HTMLButtonElement>("ask-close");
+const askLog = $<HTMLDivElement>("ask-log");
+const askForm = $<HTMLFormElement>("ask-form");
+const askInput = $<HTMLTextAreaElement>("ask-input");
+const askSend = $<HTMLButtonElement>("ask-send");
+const askStatus = $<HTMLDivElement>("ask-status");
 
-let data: NeuralData = { nodes: [], links: [], clusters: [], days: [] };
 let nodes: GraphNode[] = [];
 let nodeById = new Map<string, GraphNode>();
-let links: NeuralLink[] = [];
-let focused: string | null = null;
-let hovered: GraphNode | null = null;
+let adjacency = new Map<string, Set<string>>();
+let links: GraphLink[] = [];
+let clusters: TopicCluster[] = [];
+let conversationCount = 0;
+let totalConversations = 0;
+let totalKeys = 0;
+let totalLinks = 0;
+let drawBudget = new Set<string>();
+let hubIds = new Set<string>();
 
-let width = 0;
-let height = 0;
-let dpr = 1;
-/** View transform: screen = world * scale + offset. */
-let scale = 1;
-let offsetX = 0;
-let offsetY = 0;
+const state = {
+  focused: null as GraphNode | null,
+  hovered: null as GraphNode | null,
+};
 
-let dragging = false;
-let dragMoved = false;
-let dragStartX = 0;
-let dragStartY = 0;
-let dragOriginX = 0;
-let dragOriginY = 0;
-/** A pending single-click, so a double click can cancel it. */
-type ClickTimer = ReturnType<typeof setTimeout>;
-let clickTimer: ClickTimer | undefined;
+let askOpen = false;
+let askBusy = false;
 
-function clusterColor(clusterId: number): string {
-  return CLUSTER_COLORS[clusterId % CLUSTER_COLORS.length]!;
+const view = { width: 0, height: 0, dpr: 1, scale: 1, ox: 0, oy: 0 };
+let drag: { x: number; y: number; ox: number; oy: number; moved: boolean } | null = null;
+
+function el(tag: string, props?: Record<string, unknown>, ...children: unknown[]): HTMLElement {
+  const node = document.createElement(tag);
+  for (const [key, value] of Object.entries(props ?? {})) {
+    if (value === null || value === undefined || value === false) continue;
+    if (key === "class") node.className = String(value);
+    else if (key === "text") node.textContent = String(value);
+    else if (key.startsWith("on")) node.addEventListener(key.slice(2), value as EventListener);
+    else node.setAttribute(key, value === true ? "" : String(value));
+  }
+  for (const child of children.flat()) {
+    if (child === null || child === undefined || child === false) continue;
+    node.append(child instanceof Node ? child : document.createTextNode(String(child)));
+  }
+  return node;
+}
+
+function fmtDuration(seconds: number | null): string {
+  const s = Math.round(seconds ?? 0);
+  if (s < 60) return `${s} s`;
+  if (s < 3600) return `${Math.round(s / 60)} min`;
+  return `${Math.floor(s / 3600)} h ${String(Math.round((s % 3600) / 60)).padStart(2, "0")} min`;
+}
+
+const MONTHS = [
+  "January",
+  "February",
+  "March",
+  "April",
+  "May",
+  "June",
+  "July",
+  "August",
+  "September",
+  "October",
+  "November",
+  "December",
+];
+
+/** "28 November 2026", with the full month name. */
+function fmtDate(date: string): string {
+  const [year, month, day] = date.split("-");
+  return `${Number(day)} ${MONTHS[Number(month) - 1] ?? month} ${year}`;
+}
+
+/** "28 November 2026 · 05:27:50 → 05:28", with 24-hour times. */
+function fmtWhen(start: string | null, end: string | null): string | null {
+  if (!start) return null;
+  const [date, time] = start.split("T");
+  if (!date || !time) return start.replace("T", " ");
+  const from = time.slice(0, 8);
+  const endDate = end?.slice(0, 10);
+  const endTime = end?.slice(11, 16);
+  const endLabel = endDate && endDate !== date ? `${fmtDate(endDate)} ` : "";
+  const to = endTime ? ` → ${endLabel}${endTime}` : "";
+  return `${fmtDate(date)} · ${from}${to}`;
+}
+
+/** A few lines of transcript with a button to reveal the rest. */
+function transcriptBlock(text: string): HTMLElement {
+  const body = el("div", { class: "transcript" }, el("p", { text }));
+  const button = el("button", {
+    type: "button",
+    class: "transcript-toggle",
+    text: "Expand transcript",
+  });
+  button.addEventListener("click", () => {
+    const expanded = body.classList.toggle("expanded");
+    button.textContent = expanded ? "Collapse transcript" : "Expand transcript";
+  });
+  return el("div", { class: "transcript-wrap" }, body, el("div", { class: "transcript-actions" }, button));
+}
+
+/** Render the summary's Markdown without dropping any of the model's words. */
+function summaryBlock(text: string, promoteFirst = true): HTMLElement {
+  type Block = { kind: "p" | "li"; text: string };
+  const blocks: Block[] = [];
+  for (const raw of text.replace(/\r\n/g, "\n").split("\n")) {
+    const line = raw.trim();
+    if (!line) continue;
+    const bullet = line.match(/^[-*•]\s+(.*)$/);
+    if (bullet) blocks.push({ kind: "li", text: bullet[1]!.trim() });
+    else blocks.push({ kind: "p", text: line });
+  }
+
+  const root = el("div", { class: "summary" });
+  const paragraphs = blocks.filter((block) => block.kind === "p");
+  const bullets = blocks.filter((block) => block.kind === "li");
+
+  // A real paragraph is already a lead. Otherwise the first bullet is the
+  // model's opening point; keep it visible and let the remaining bullets form
+  // the paced list. When the frontmatter already has a gist, it is the lead
+  // and the summary starts directly with its points.
+  let lead: string | null = promoteFirst
+    ? paragraphs[0]?.text ?? (bullets.length > 3 ? bullets[0]?.text ?? null : null)
+    : null;
+  const leadIsBullet = promoteFirst && !paragraphs.length && lead !== null;
+
+  if (lead) root.append(el("p", { class: "summary-lead" }, ...inlineNodes(lead)));
+  for (const paragraph of paragraphs.slice(lead && !leadIsBullet ? 1 : 0)) {
+    root.append(el("p", { class: "summary-copy" }, ...inlineNodes(paragraph.text)));
+  }
+
+  const points = leadIsBullet ? bullets.slice(1) : bullets;
+  if (points.length) {
+    const visible = 3;
+    const hidden = points.length - visible;
+    const list = el("ul", { class: `summary-list${hidden > 0 ? " collapsed" : ""}` });
+    points.forEach((point, index) => {
+      list.append(
+        el(
+          "li",
+          { class: index >= visible ? "summary-extra" : "" },
+          ...inlineNodes(point.text),
+        ),
+      );
+    });
+    root.append(list);
+
+    if (hidden > 0) {
+      const button = el("button", {
+        type: "button",
+        class: "transcript-toggle summary-toggle",
+        text: `Show full summary (${hidden} more)`,
+        "aria-expanded": "false",
+      });
+      button.addEventListener("click", () => {
+        const expanded = !list.classList.toggle("collapsed");
+        button.textContent = expanded ? "Collapse summary" : `Show full summary (${hidden} more)`;
+        button.setAttribute("aria-expanded", String(expanded));
+      });
+      root.append(el("div", { class: "summary-actions" }, button));
+    }
+  }
+
+  return root;
+}
+
+/** Split **bold** runs without letting model text become HTML. */
+function inlineNodes(text: string): Array<Node | string> {
+  return text
+    .split(/(\*\*[^*]+\*\*)/g)
+    .filter(Boolean)
+    .map((part) =>
+      part.startsWith("**") && part.endsWith("**")
+        ? el("strong", { text: part.slice(2, -2) })
+        : part,
+    );
+}
+
+function clusterColor(label: string | null): string {
+  if (!label) return UNFILED;
+  const index = clusters.findIndex((cluster) => cluster.label === label);
+  return CLUSTER_COLORS[Math.max(0, index) % CLUSTER_COLORS.length]!;
+}
+
+/* ---------- build ---------- */
+
+/** The visible CC0 brain occupies this top-view oval. */
+const ART_BRAIN = { cx: 0.5, cy: 0.48, rx: 0.37, ry: 0.4 };
+
+function pointInArtBrain(x: number, y: number, margin = 0): boolean {
+  const rx = Math.max(0.01, ART_BRAIN.rx - margin);
+  const ry = Math.max(0.01, ART_BRAIN.ry - margin);
+  const dx = (x - ART_BRAIN.cx) / rx;
+  const dy = (y - ART_BRAIN.cy) / ry;
+  return dx * dx + dy * dy <= 1;
 }
 
 /**
- * What a node says under itself: when the recording stopped.
+ * Display-side density pass.
  *
- * The cluster label is a topic guess built from whatever keys happened to be
- * frequent, so it reads as noise ("alugar na kato / bamboo pot") on a graph of
- * conversations. Time is what a reader can actually navigate by.
+ * The server packing is left untouched. Visible nodes are separated toward
+ * sqrt(brain area / visible nodes); pairs in different conversation groups
+ * move their whole group, while pairs inside one group spread only those two
+ * nodes. This keeps groups together without allowing a dense clump to survive.
  */
-function nodeLabel(node: GraphNode): string {
-  const stamp = node.ended_at ?? node.started_at;
-  if (!stamp) return node.id;
-  // "2026-12-08 06:31" — enough to place it, short enough to fit under a node.
-  return stamp.slice(0, 16).replace("T", " ");
+function spreadVisibleNodeDensity(): void {
+  const visible = nodes.filter(
+    (node) =>
+      drawBudget.has(node.id) &&
+      (node.kind === "conversation" || node.refs.length >= 2),
+  );
+  if (visible.length < 2) return;
+  if (visible.length > 500) return; // budgeted banks are rendered without an O(n^2) visible pass
+
+  const area = (() => {
+    let sum = 0;
+    for (let index = 0; index < VIEW_BRAIN_OUTLINE.length; index += 1) {
+      const left = VIEW_BRAIN_OUTLINE[index]!;
+      const right = VIEW_BRAIN_OUTLINE[(index + 1) % VIEW_BRAIN_OUTLINE.length]!;
+      sum += left.x * right.y - right.x * left.y;
+    }
+    return Math.abs(sum) / 2;
+  })();
+  const target = Math.sqrt(area / visible.length) * WORLD;
+  const groups = new Map<string, GraphNode[]>();
+  for (const node of visible) {
+    const id = node.kind === "conversation" ? node.id : `c:${node.refs[0]}`;
+    const group = groups.get(id) ?? [];
+    group.push(node);
+    groups.set(id, group);
+  }
+  const groupOf = new Map<string, string>();
+  for (const [id, group] of groups) for (const node of group) groupOf.set(node.id, id);
+  const centerX = 0.5 * WORLD;
+  const centerY = 0.48 * WORLD;
+
+  const shift = (group: GraphNode[], dx: number, dy: number): void => {
+    for (const node of group) {
+      node.wx += dx;
+      node.wy += dy;
+    }
+  };
+
+  for (let iteration = 0; iteration < 420; iteration += 1) {
+    for (let leftIndex = 0; leftIndex < visible.length; leftIndex += 1) {
+      const left = visible[leftIndex]!;
+      for (let rightIndex = leftIndex + 1; rightIndex < visible.length; rightIndex += 1) {
+        const right = visible[rightIndex]!;
+        const dx = right.wx - left.wx;
+        const dy = right.wy - left.wy;
+        const distance = Math.hypot(dx, dy);
+        if (distance >= target) continue;
+        const unitX = distance > 1e-6 ? dx / distance : Math.cos(leftIndex + rightIndex);
+        const unitY = distance > 1e-6 ? dy / distance : Math.sin(leftIndex + rightIndex);
+        const correction = (target - distance) * 0.5 + 0.01;
+        if (groupOf.get(left.id) === groupOf.get(right.id)) {
+          left.wx -= unitX * correction;
+          left.wy -= unitY * correction;
+          right.wx += unitX * correction;
+          right.wy += unitY * correction;
+        } else {
+          const leftGroup = groups.get(groupOf.get(left.id)!)!;
+          const rightGroup = groups.get(groupOf.get(right.id)!)!;
+          shift(leftGroup, -unitX * correction, -unitY * correction);
+          shift(rightGroup, unitX * correction, unitY * correction);
+        }
+      }
+    }
+
+    for (const group of groups.values()) {
+      const outside = group.some(
+        (node) => !pointInArtBrain(node.wx / WORLD, node.wy / WORLD, 0.025),
+      );
+      if (outside) {
+        shift(group, (centerX - group[0]!.wx) * 0.012, (centerY - group[0]!.wy) * 0.012);
+      }
+    }
+  }
+
+  for (const node of visible) {
+    const x = node.wx;
+    const y = node.wy;
+    if (!pointInArtBrain(x / WORLD, y / WORLD, 0.005)) {
+      let scale = 1;
+      let insideX = x;
+      let insideY = y;
+      while (scale > 0.02 && !pointInArtBrain(insideX / WORLD, insideY / WORLD, 0.005)) {
+        scale *= 0.9;
+        insideX = centerX + (x - centerX) * scale;
+        insideY = centerY + (y - centerY) * scale;
+      }
+      node.wx = insideX;
+      node.wy = insideY;
+    }
+  }
+
+  for (let pass = 0; pass < 80; pass += 1) {
+    let moved = false;
+    for (let leftIndex = 0; leftIndex < visible.length; leftIndex += 1) {
+      const left = visible[leftIndex]!;
+      for (let rightIndex = leftIndex + 1; rightIndex < visible.length; rightIndex += 1) {
+        const right = visible[rightIndex]!;
+        const dx = right.wx - left.wx;
+        const dy = right.wy - left.wy;
+        const distance = Math.hypot(dx, dy);
+        const minimum = Math.max(left.radius + right.radius + 8, target * 0.95);
+        if (distance >= minimum) continue;
+        const unitX = distance > 1e-6 ? dx / distance : 0.7;
+        const unitY = distance > 1e-6 ? dy / distance : 0.7;
+        const correction = (minimum - distance) * 0.5 + 0.01;
+        left.wx -= unitX * correction;
+        left.wy -= unitY * correction;
+        right.wx += unitX * correction;
+        right.wy += unitY * correction;
+        moved = true;
+      }
+    }
+    for (const node of visible) {
+      if (pointInArtBrain(node.wx / WORLD, node.wy / WORLD, 0.005)) continue;
+      let scale = 1;
+      let x = node.wx;
+      let y = node.wy;
+      while (scale > 0.02 && !pointInArtBrain(x / WORLD, y / WORLD, 0.005)) {
+        scale *= 0.9;
+        x = centerX + (node.wx - centerX) * scale;
+        y = centerY + (node.wy - centerY) * scale;
+      }
+      node.wx = x;
+      node.wy = y;
+      moved = true;
+    }
+    if (!moved) break;
+  }
+
+  for (const node of visible) {
+    node.x = node.wx / WORLD;
+    node.y = node.wy / WORLD;
+  }
 }
 
-function fmtDate(value: string | null): string {
-  if (!value) return "unknown";
-  return value.slice(0, 16).replace("T", " ");
-}
-
-function resize() {
-  const rect = canvas.getBoundingClientRect();
-  dpr = Math.min(window.devicePixelRatio || 1, 2);
-  width = Math.max(1, rect.width);
-  height = Math.max(1, rect.height);
-  canvas.width = Math.floor(width * dpr);
-  canvas.height = Math.floor(height * dpr);
-  ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
-}
-
-function build() {
-  const labelByCluster = new Map(data.clusters.map((c) => [c.id, c.label]));
+function build(data: NeuralData): void {
+  const linkCount = new Map<string, number>();
+  for (const link of data.links) {
+    linkCount.set(link.source, (linkCount.get(link.source) ?? 0) + 1);
+    linkCount.set(link.target, (linkCount.get(link.target) ?? 0) + 1);
+  }
+  const nodeShrink = Math.min(1, Math.sqrt(MAX_NODES_DRAWN / Math.max(MAX_NODES_DRAWN, data.nodes.length)));
   nodes = data.nodes.map((node) => ({
     ...node,
+    radius: NODE_SIZE_BASE * Math.pow(linkCount.get(node.id) ?? 1, NODE_SIZE_EXPONENT) * nodeShrink,
     wx: node.x * WORLD,
     wy: node.y * WORLD,
-    radius: RADIUS_BASE + Math.sqrt(Math.max(1, node.segments)) * RADIUS_PER_KEY,
-    clusterLabel: labelByCluster.get(node.cluster) ?? "topic",
     sx: 0,
     sy: 0,
     sr: 0,
     visible: false,
+    phase: ((node.x * 91.7 + node.y * 37.3) % 1) * Math.PI * 2,
   }));
   nodeById = new Map(nodes.map((node) => [node.id, node]));
+  adjacency = new Map(nodes.map((node) => [node.id, new Set<string>()]));
   // A link whose endpoint is missing would throw mid-frame; drop it instead.
-  links = data.links.filter(
-    (link) => nodeById.has(link.source) && nodeById.has(link.target),
+  links = [];
+  for (const link of data.links) {
+    const a = nodeById.get(link.source);
+    const b = nodeById.get(link.target);
+    if (!a || !b) continue;
+    let hash = 2166136261;
+    const seed = `${a.id}\0${b.id}`;
+    for (let index = 0; index < seed.length; index += 1) {
+      hash ^= seed.charCodeAt(index);
+      hash = Math.imul(hash, 16777619);
+    }
+    const unsigned = hash >>> 0;
+    const key = a.kind === "key" ? a : b;
+    links.push({
+      a,
+      b,
+      phase: (unsigned % 997) / 997,
+      weight: Math.max(1, key.refs.length),
+      defaultVisible: false,
+    });
+    adjacency.get(a.id)!.add(b.id);
+    adjacency.get(b.id)!.add(a.id);
+  }
+  // Deterministic weight ranking: shared keys carry more weight than keys
+  // mentioned by one conversation. Keep the strongest fifth at default.
+  const ranked = [...links].sort(
+    (left, right) =>
+      right.weight - left.weight ||
+      left.a.id.localeCompare(right.a.id) ||
+      left.b.id.localeCompare(right.b.id),
   );
+  const cutoff = Math.min(
+    MAX_LINKS_DRAWN,
+    Math.max(1, Math.ceil(ranked.length * LINK_DEFAULT_FRACTION)),
+  );
+  ranked.forEach((link, index) => {
+    link.defaultVisible = index < cutoff;
+  });
+  clusters = data.clusters;
+  conversationCount = nodes.filter((node) => node.kind === "conversation").length;
+  totalConversations = conversationCount;
+  totalKeys = nodes.length - conversationCount;
+  totalLinks = data.links.length;
+  drawBudget = new Set(
+    [...nodes]
+      .sort((left, right) =>
+        (right.kind === "conversation" ? 1 : 0) - (left.kind === "conversation" ? 1 : 0) ||
+        (adjacency.get(right.id)?.size ?? 0) - (adjacency.get(left.id)?.size ?? 0) ||
+        left.id.localeCompare(right.id),
+      )
+      .slice(0, MAX_NODES_DRAWN)
+      .map((node) => node.id),
+  );
+  hubIds = new Set(
+    [...nodes]
+      .sort(
+        (left, right) =>
+          (adjacency.get(right.id)?.size ?? 0) - (adjacency.get(left.id)?.size ?? 0) ||
+          left.id.localeCompare(right.id),
+      )
+      .slice(0, 10)
+      .map((node) => node.id),
+  );
+  spreadVisibleNodeDensity();
 }
 
-/** Centre the whole graph in view with a small margin. */
-function fit() {
+/**
+ * What lights up when a node is clicked.
+ *
+ *   core    — the node and its direct neighbours: a conversation's keys, or
+ *             the conversations that mention a key.
+ *   related — one step further, and only through keys shared by two or more
+ *             conversations: the conversations a conversation is tied to, or
+ *             the keys its conversations have in common.
+ *
+ * The other conversations' own keys stay dark. Lighting every key of every
+ * related conversation lit more than a third of the graph for one key.
+ */
+function highlight(
+  node: GraphNode,
+  includeRelated = true,
+): { core: Set<string>; related: Set<string> } {
+  const core = new Set<string>([node.id]);
+  const related = new Set<string>();
+  const neighbours = adjacency.get(node.id) ?? new Set<string>();
+  for (const id of neighbours) core.add(id);
+  if (!includeRelated) return { core, related };
+  if (node.kind === "conversation") {
+    for (const keyId of neighbours) {
+      for (const other of adjacency.get(keyId) ?? []) {
+        if (other !== node.id) related.add(other);
+      }
+    }
+    return { core, related };
+  }
+  const counts = new Map<string, number>();
+  for (const conversationId of neighbours) {
+    for (const other of adjacency.get(conversationId) ?? []) {
+      if (other === node.id || nodeById.get(other)!.refs.length < 2) continue;
+      counts.set(other, (counts.get(other) ?? 0) + 1);
+    }
+  }
+  for (const [id, count] of counts) if (count >= 2) related.add(id);
+  return { core, related };
+}
+
+/* ---------- view ---------- */
+
+function resize(): void {
+  const rect = canvas.getBoundingClientRect();
+  view.dpr = Math.min(window.devicePixelRatio || 1, 2);
+  view.width = Math.max(1, rect.width);
+  view.height = Math.max(1, rect.height);
+  canvas.width = Math.floor(view.width * view.dpr);
+  canvas.height = Math.floor(view.height * view.dpr);
+  ctx.setTransform(view.dpr, 0, 0, view.dpr, 0, 0);
+  scheduleRender();
+}
+
+/**
+ * Centre the whole graph in the area the chrome leaves free: below the brand,
+ * above the controls, and left of the panel when it is open.
+ */
+function fit(): void {
   if (!nodes.length) return;
   let minX = Infinity;
   let maxX = -Infinity;
   let minY = Infinity;
   let maxY = -Infinity;
   for (const node of nodes) {
-    minX = Math.min(minX, node.wx - node.radius);
-    maxX = Math.max(maxX, node.wx + node.radius);
-    minY = Math.min(minY, node.wy - node.radius);
-    maxY = Math.max(maxY, node.wy + node.radius);
+    minX = Math.min(minX, node.wx);
+    maxX = Math.max(maxX, node.wx);
+    minY = Math.min(minY, node.wy);
+    maxY = Math.max(maxY, node.wy);
   }
+  // Fit the lateral silhouette and brainstem too, so the organ is never clipped.
+  for (const point of VIEW_BRAIN_OUTLINE) {
+    minX = Math.min(minX, point.x * WORLD);
+    maxX = Math.max(maxX, point.x * WORLD);
+    minY = Math.min(minY, point.y * WORLD);
+    maxY = Math.max(maxY, point.y * WORLD);
+  }
+  maxY = Math.max(maxY, 0.93 * WORLD);
   const spanX = Math.max(1, maxX - minX);
   const spanY = Math.max(1, maxY - minY);
-  const margin = 64;
-  scale = Math.max(
+  const freeWidth = Math.max(1, view.width - PAD_X * 2);
+  const freeHeight = Math.max(1, view.height - PAD_TOP - PAD_BOTTOM);
+  const targetWidth = freeWidth * 0.9;
+  const targetHeight = view.height * BRAIN_VIEW_SHARE;
+  view.scale = Math.max(
     MIN_SCALE,
-    Math.min((width - margin * 2) / spanX, (height - margin * 2) / spanY),
+    Math.min(targetWidth / spanX, targetHeight / spanY),
   );
-  offsetX = width / 2 - ((minX + maxX) / 2) * scale;
-  offsetY = height / 2 - ((minY + maxY) / 2) * scale;
+  view.ox = PAD_X + freeWidth / 2 - ((minX + maxX) / 2) * view.scale;
+  view.oy = PAD_TOP + freeHeight / 2 - ((minY + maxY) / 2) * view.scale;
+  scheduleRender();
 }
 
-function zoomAt(px: number, py: number, factor: number) {
-  const next = Math.max(MIN_SCALE, Math.min(MAX_SCALE, scale * factor));
-  const ratio = next / scale;
-  offsetX = px - (px - offsetX) * ratio;
-  offsetY = py - (py - offsetY) * ratio;
-  scale = next;
+function zoomAt(px: number, py: number, factor: number): void {
+  const next = Math.max(MIN_SCALE, Math.min(MAX_SCALE, view.scale * factor));
+  const ratio = next / view.scale;
+  view.ox = px - (px - view.ox) * ratio;
+  view.oy = py - (py - view.oy) * ratio;
+  view.scale = next;
+  scheduleRender();
 }
 
-/** A node never shrinks below this on screen, however far you zoom out. */
-const MIN_SCREEN_RADIUS = 5;
+/**
+ * Single-conversation keys have no links, so at rest they are visual dust.
+ * They appear only while their conversation is hovered or focused, leaving a
+ * clean graph without the old background lattice.
+ */
+function isDisplayed(node: GraphNode): boolean {
+  if (!drawBudget.has(node.id)) return false;
+  if (node.kind === "conversation" || node.refs.length >= 2) return true;
+  const hot =
+    state.hovered?.kind === "conversation"
+      ? state.hovered
+      : state.focused?.kind === "conversation"
+        ? state.focused
+        : null;
+  return Boolean(hot && node.refs.includes(hot.refs[0]!));
+}
 
-function project() {
+function project(): void {
   for (const node of nodes) {
-    node.sx = node.wx * scale + offsetX;
-    node.sy = node.wy * scale + offsetY;
-    // Radius follows the zoom but never collapses: at fit scale a world-space
-    // radius of 16 is only a few pixels, which reads as a dot rather than a
-    // node, and makes labels impossible to place.
-    node.sr = Math.max(MIN_SCREEN_RADIUS, node.radius * scale);
+    node.sx = node.wx * view.scale + view.ox;
+    node.sy = node.wy * view.scale + view.oy;
+    node.sr = Math.max(MIN_NODE_RADIUS, node.radius * view.scale);
     node.visible =
+      isDisplayed(node) &&
       node.sx + node.sr > 0 &&
-      node.sx - node.sr < width &&
+      node.sx - node.sr < view.width &&
       node.sy + node.sr > 0 &&
-      node.sy - node.sr < height;
+      node.sy - node.sr < view.height;
   }
 }
 
-function neighbourIds(id: string): Set<string> {
-  const out = new Set<string>([id]);
-  for (const link of links) {
-    if (link.source === id) out.add(link.target);
-    else if (link.target === id) out.add(link.source);
-  }
-  return out;
+/* ---------- glow ---------- */
+
+const glowCache = new Map<string, HTMLCanvasElement>();
+
+function glowFor(color: string): HTMLCanvasElement {
+  const cached = glowCache.get(color);
+  if (cached) return cached;
+  const sprite = document.createElement("canvas");
+  sprite.width = 64;
+  sprite.height = 64;
+  const g = sprite.getContext("2d")!;
+  const gradient = g.createRadialGradient(32, 32, 0, 32, 32, 32);
+  gradient.addColorStop(0, color);
+  gradient.addColorStop(0.18, color);
+  gradient.addColorStop(0.45, "rgba(0, 0, 0, 0)");
+  gradient.addColorStop(1, "rgba(0, 0, 0, 0)");
+  g.fillStyle = gradient;
+  g.fillRect(0, 0, 64, 64);
+  glowCache.set(color, sprite);
+  return sprite;
 }
 
-function draw() {
-  ctx.clearRect(0, 0, width, height);
+function starColor(node: GraphNode): string {
+  if (node.kind === "key") return node.refs.length >= 2 ? KEY_SHARED : KEY_SINGLE;
+  return clusterColor(node.cluster);
+}
+
+function linkColor(link: GraphLink): string {
+  const node = link.a.kind === "conversation" ? link.a : link.b;
+  return starColor(node);
+}
+
+function bundleAnchors(): Map<string, { x: number; y: number }> {
+  const anchors = new Map<string, { x: number; y: number }>();
+  for (const node of nodes) {
+    let sumX = 0;
+    let sumY = 0;
+    let count = 0;
+    for (const id of adjacency.get(node.id) ?? []) {
+      const other = nodeById.get(id);
+      if (!other) continue;
+      sumX += other.sx;
+      sumY += other.sy;
+      count += 1;
+    }
+    anchors.set(
+      node.id,
+      count ? { x: sumX / count, y: sumY / count } : { x: node.sx, y: node.sy },
+    );
+  }
+  return anchors;
+}
+
+function linkCurve(
+  link: GraphLink,
+  anchors: Map<string, { x: number; y: number }>,
+): { c1x: number; c1y: number; c2x: number; c2y: number } {
+  const conversation = link.a.kind === "conversation" ? link.a : link.b;
+  const key = link.a.kind === "key" ? link.a : link.b;
+  const conversationAnchor = anchors.get(conversation.id) ?? {
+    x: (conversation.sx + key.sx) / 2,
+    y: (conversation.sy + key.sy) / 2,
+  };
+  const keyAnchor = anchors.get(key.id) ?? {
+    x: (conversation.sx + key.sx) / 2,
+    y: (conversation.sy + key.sy) / 2,
+  };
+  // Every link leaving a conversation shares its first control point, and
+  // every link entering a key shares its second. The curves therefore leave
+  // and arrive as a bundle instead of fanning across the whole brain.
+  return {
+    c1x: conversation.sx + (conversationAnchor.x - conversation.sx) * 0.58,
+    c1y: conversation.sy + (conversationAnchor.y - conversation.sy) * 0.58,
+    c2x: key.sx + (keyAnchor.x - key.sx) * 0.38,
+    c2y: key.sy + (keyAnchor.y - key.sy) * 0.38,
+  };
+}
+
+function linkPoint(
+  link: GraphLink,
+  curve: { c1x: number; c1y: number; c2x: number; c2y: number },
+  t: number,
+): { x: number; y: number } {
+  const inverse = 1 - t;
+  const a = inverse * inverse * inverse;
+  const b = 3 * inverse * inverse * t;
+  const c = 3 * inverse * t * t;
+  const d = t * t * t;
+  return {
+    x: a * link.a.sx + b * curve.c1x + c * curve.c2x + d * link.b.sx,
+    y: a * link.a.sy + b * curve.c1y + c * curve.c2y + d * link.b.sy,
+  };
+}
+
+function drawBrain(dimmed: boolean): void {
+  if (brainTint) {
+    let minX = Infinity;
+    let maxX = -Infinity;
+    let minY = Infinity;
+    let maxY = -Infinity;
+    for (const point of VIEW_BRAIN_OUTLINE) {
+      minX = Math.min(minX, point.x * WORLD);
+      maxX = Math.max(maxX, point.x * WORLD);
+      minY = Math.min(minY, point.y * WORLD);
+      maxY = Math.max(maxY, point.y * WORLD);
+    }
+    const x = minX * view.scale + view.ox;
+    const y = minY * view.scale + view.oy;
+    const width = (maxX - minX) * view.scale;
+    const height = (maxY - minY) * view.scale;
+    ctx.save();
+    ctx.globalAlpha = dimmed ? 0.1 : 0.2;
+    ctx.drawImage(
+      brainTint,
+      x - width * 0.035,
+      y - height * 0.035,
+      width * 1.07,
+      height * 1.07,
+    );
+    ctx.restore();
+    return;
+  }
+  const sx = (x: number): number => x * WORLD * view.scale + view.ox;
+  const sy = (y: number): number => y * WORLD * view.scale + view.oy;
+  const contour = (scale: number): void => {
+    const points = VIEW_BRAIN_OUTLINE.map((point) => ({
+      x: sx(0.5 + (point.x - 0.5) * scale),
+      y: sy(0.5 + (point.y - 0.5) * scale),
+    }));
+    const count = points.length;
+    const midpoint = (left: { x: number; y: number }, right: { x: number; y: number }) => ({
+      x: (left.x + right.x) / 2,
+      y: (left.y + right.y) / 2,
+    });
+    const start = midpoint(points[count - 1]!, points[0]!);
+    ctx.beginPath();
+    ctx.moveTo(start.x, start.y);
+    for (let index = 0; index < count; index += 1) {
+      const point = points[index]!;
+      const next = points[(index + 1) % count]!;
+      const end = midpoint(point, next);
+      ctx.quadraticCurveTo(point.x, point.y, end.x, end.y);
+    }
+    ctx.closePath();
+  };
+
+  ctx.save();
+  ctx.globalAlpha = dimmed ? 0.5 : 1;
+  ctx.lineJoin = "round";
+  ctx.lineCap = "round";
+
+  ctx.save();
+  contour(1);
+  ctx.clip();
+  const centerX = sx(0.5);
+  const centerY = sy(0.47);
+  const wash = ctx.createRadialGradient(
+    centerX,
+    centerY,
+    0,
+    centerX,
+    centerY,
+    Math.max(1, 0.44 * WORLD * view.scale),
+  );
+  wash.addColorStop(0, "rgba(18, 38, 62, 0.58)");
+  wash.addColorStop(0.66, "rgba(10, 20, 34, 0.42)");
+  wash.addColorStop(1, "rgba(4, 10, 18, 0.12)");
+  ctx.fillStyle = wash;
+  ctx.fillRect(0, 0, view.width, view.height);
+
+  // Split the wash into two very low-contrast hemispheres. The dark fissure
+  // below is the structural separator; this only keeps the two halves from
+  // reading as one uniform disc.
+  const hemispheres = ctx.createLinearGradient(sx(0.08), 0, sx(0.93), 0);
+  hemispheres.addColorStop(0, "rgba(95, 230, 255, 0.026)");
+  hemispheres.addColorStop(0.46, "rgba(0, 0, 0, 0)");
+  hemispheres.addColorStop(0.54, "rgba(0, 0, 0, 0)");
+  hemispheres.addColorStop(1, "rgba(167, 139, 250, 0.026)");
+  ctx.fillStyle = hemispheres;
+  ctx.fillRect(0, 0, view.width, view.height);
+  ctx.restore();
+
+  ctx.strokeStyle = "rgba(95, 230, 255, 0.36)";
+  ctx.lineWidth = 1.7;
+  contour(1.005);
+  ctx.stroke();
+
+  // Forty-eight deterministic, meandering sulci clipped to the brain. They
+  // are deliberately not parallel rings; each has its own control points.
+  ctx.save();
+  contour(1);
+  ctx.clip();
+  let seed = 0x9e3779b9;
+  const random = (): number => {
+    seed = (Math.imul(seed, 1664525) + 1013904223) >>> 0;
+    return seed / 4294967296;
+  };
+  ctx.strokeStyle = "rgba(167, 139, 250, 0.1)";
+  ctx.lineWidth = 0.7;
+  for (let index = 0; index < 48; index += 1) {
+    const startX = 0.1 + random() * 0.8;
+    const startY = 0.1 + random() * 0.7;
+    const angle = random() * Math.PI * 2;
+    const length = 0.05 + random() * 0.12;
+    const endX = Math.min(0.94, Math.max(0.06, startX + Math.cos(angle) * length));
+    const endY = Math.min(0.84, Math.max(0.06, startY + Math.sin(angle) * length));
+    const c1x = startX + Math.cos(angle + 0.55) * length * 0.55;
+    const c1y = startY + Math.sin(angle + 0.55) * length * 0.55;
+    const c2x = endX - Math.cos(angle + 0.55) * length * 0.4;
+    const c2y = endY - Math.sin(angle + 0.55) * length * 0.4;
+    ctx.beginPath();
+    ctx.moveTo(sx(startX), sy(startY));
+    ctx.bezierCurveTo(sx(c1x), sy(c1y), sx(c2x), sy(c2y), sx(endX), sy(endY));
+    ctx.stroke();
+  }
+  ctx.restore();
+
+  // The Sylvian fissure separates the temporal lobe from the frontal and
+  // parietal operculum in a lateral view.
+  ctx.strokeStyle = "rgba(95, 230, 255, 0.2)";
+  ctx.lineWidth = 1.2;
+  ctx.beginPath();
+  ctx.moveTo(sx(0.1), sy(0.57));
+  ctx.bezierCurveTo(sx(0.24), sy(0.54), sx(0.4), sy(0.56), sx(0.53), sy(0.62));
+  ctx.stroke();
+
+  // Lobe-defining sulci: central, parieto-occipital, and temporal.
+  ctx.strokeStyle = "rgba(95, 230, 255, 0.12)";
+  ctx.lineWidth = 0.8;
+  ctx.beginPath();
+  ctx.moveTo(sx(0.53), sy(0.09));
+  ctx.bezierCurveTo(sx(0.5), sy(0.25), sx(0.46), sy(0.42), sx(0.42), sy(0.58));
+  ctx.stroke();
+  ctx.beginPath();
+  ctx.moveTo(sx(0.76), sy(0.1));
+  ctx.bezierCurveTo(sx(0.8), sy(0.25), sx(0.84), sy(0.4), sx(0.88), sy(0.57));
+  ctx.stroke();
+  ctx.beginPath();
+  ctx.moveTo(sx(0.08), sy(0.66));
+  ctx.bezierCurveTo(sx(0.18), sy(0.64), sx(0.28), sy(0.68), sx(0.37), sy(0.75));
+  ctx.stroke();
+
+  // Cerebellum: a filled posterior lobe entirely inside the silhouette, with
+  // fine horizontal folia.
+  const cerebellum = (): void => {
+    ctx.beginPath();
+    ctx.moveTo(sx(0.58), sy(0.73));
+    ctx.bezierCurveTo(sx(0.61), sy(0.8), sx(0.7), sy(0.84), sx(0.78), sy(0.83));
+    ctx.bezierCurveTo(sx(0.84), sy(0.82), sx(0.87), sy(0.77), sx(0.87), sy(0.7));
+    ctx.bezierCurveTo(sx(0.8), sy(0.72), sx(0.68), sy(0.73), sx(0.58), sy(0.73));
+    ctx.closePath();
+  };
+  cerebellum();
+  ctx.fillStyle = "rgba(95, 230, 255, 0.065)";
+  ctx.fill();
+  ctx.strokeStyle = "rgba(95, 230, 255, 0.3)";
+  ctx.lineWidth = 0.9;
+  ctx.stroke();
+  ctx.strokeStyle = "rgba(95, 230, 255, 0.2)";
+  ctx.lineWidth = 0.6;
+  ctx.save();
+  cerebellum();
+  ctx.clip();
+  for (let index = 0; index < 6; index += 1) {
+    const y = 0.735 + index * 0.011;
+    ctx.beginPath();
+    ctx.moveTo(sx(0.6), sy(y));
+    ctx.bezierCurveTo(
+      sx(0.65),
+      sy(y + 0.027),
+      sx(0.79),
+      sy(y + 0.027),
+      sx(0.855),
+      sy(y - 0.002),
+    );
+    ctx.stroke();
+  }
+  ctx.restore();
+
+  // Short, narrow brainstem below the temporal/occipital mass.
+  ctx.strokeStyle = "rgba(95, 230, 255, 0.27)";
+  ctx.lineWidth = 0.8;
+  ctx.beginPath();
+  ctx.moveTo(sx(0.47), sy(0.84));
+  ctx.bezierCurveTo(sx(0.47), sy(0.88), sx(0.48), sy(0.9), sx(0.49), sy(0.93));
+  ctx.stroke();
+  ctx.beginPath();
+  ctx.moveTo(sx(0.53), sy(0.84));
+  ctx.bezierCurveTo(sx(0.53), sy(0.88), sx(0.52), sy(0.9), sx(0.51), sy(0.93));
+  ctx.stroke();
+  ctx.beginPath();
+  ctx.moveTo(sx(0.49), sy(0.93));
+  ctx.quadraticCurveTo(sx(0.5), sy(0.94), sx(0.51), sy(0.93));
+  ctx.stroke();
+
+  ctx.restore();
+}
+
+/* ---------- draw ---------- */
+
+function draw(): void {
+  const drawStarted = performance.now();
+  const time = (performance.now() - startedAt) / 1000;
+  ctx.clearRect(0, 0, view.width, view.height);
   project();
 
-  const highlight = focused ? neighbourIds(focused) : null;
-  const dimOthers = highlight !== null;
+  const hot = state.hovered ?? state.focused;
+  const light = hot ? highlight(hot, !state.hovered) : null;
+  drawBrain(Boolean(light));
+  // 1 = lit, 0.65 = related, 0 = dimmed to grey.
+  const tierOf = (node: GraphNode): number => {
+    if (!light) return 1;
+    if (light.core.has(node.id)) return 1;
+    return light.related.has(node.id) ? 0.65 : 0;
+  };
 
-  // Links first, so nodes sit on top. Only those with a visible endpoint.
-  ctx.lineWidth = 1;
+  const anchors = currentBundleAnchors();
+  // Curved links first. At rest only the strongest fifth by weight is drawn;
+  // hovering any node reveals the rest. Curves leave and enter through shared
+  // endpoint anchors, so they stay bundled rather than fanning across the brain.
+  ctx.globalAlpha = 1;
+  ctx.lineCap = "round";
   for (const link of links) {
-    const a = nodeById.get(link.source)!;
-    const b = nodeById.get(link.target)!;
-    if (!a.visible && !b.visible) continue;
-    const active = !dimOthers || (highlight.has(a.id) && highlight.has(b.id));
-    ctx.globalAlpha = active ? 0.18 + link.weight * 0.5 : 0.05;
-    ctx.strokeStyle = clusterColor(a.cluster);
+    const { a, b } = link;
+    if (!a.visible || !b.visible) continue;
+    if (!light && !link.defaultVisible) continue;
+    const ta = tierOf(a);
+    const tb = tierOf(b);
+    const curve = linkCurve(link, anchors);
+    const lit = Boolean(light) && ta > 0 && tb > 0;
+    ctx.strokeStyle =
+      ta === 0 || tb === 0 ? DIM_LINK : !light ? LINK : lit ? LINK_LIT : LINK_RELATED;
+    ctx.lineWidth = 0.8;
     ctx.beginPath();
     ctx.moveTo(a.sx, a.sy);
-    ctx.lineTo(b.sx, b.sy);
+    ctx.bezierCurveTo(curve.c1x, curve.c1y, curve.c2x, curve.c2y, b.sx, b.sy);
     ctx.stroke();
-  }
-  ctx.globalAlpha = 1;
 
+    if (!REDUCED_MOTION) {
+      const tint = linkColor(link);
+      ctx.globalAlpha = lit ? 0.14 : 0.07;
+      ctx.fillStyle = lit ? "#e8f4ff" : tint;
+      for (const t of [0.36, 0.68]) {
+        const point = linkPoint(link, curve, t);
+        ctx.beginPath();
+        ctx.arc(point.x, point.y, 0.55, 0, Math.PI * 2);
+        ctx.fill();
+      }
+      ctx.globalAlpha = 1;
+    }
+  }
+
+  ctx.globalAlpha = 1;
   for (const node of nodes) {
     if (!node.visible) continue;
-    const active = !dimOthers || highlight.has(node.id);
-    const color = clusterColor(node.cluster);
-    ctx.globalAlpha = active ? 1 : 0.16;
+    const tier = tierOf(node);
+    const color = tier === 0 ? DIM_NODE : starColor(node);
+    const privateKey = node.kind === "key" && node.refs.length < 2;
+    const inCore = light?.core.has(node.id) ?? false;
+    const degree = adjacency.get(node.id)?.size ?? 0;
+    const isHub = hubIds.has(node.id);
+    const beatSpeed = REDUCED_MOTION ? 0 : state.hovered && inCore ? 4.4 : 1.35;
+    const twinkle = REDUCED_MOTION
+      ? 1
+      : 0.84 + 0.16 * Math.sin(time * beatSpeed + node.phase);
 
-    // A glow sized to the node, so a dense cluster still reads as points.
-    const glow = ctx.createRadialGradient(
-      node.sx,
-      node.sy,
-      0,
-      node.sx,
-      node.sy,
-      node.sr * 3.2,
-    );
-    glow.addColorStop(0, `${color}44`);
-    glow.addColorStop(1, "transparent");
-    ctx.fillStyle = glow;
+    // Only the top ten hubs get a soft halo. Everything else stays a clean,
+    // quiet ring, so the old noisy starburst does not return.
+    if (tier > 0 && isHub) {
+      const glow = glowFor(color);
+      const glowRadius = Math.max(22, node.sr * 4);
+      ctx.globalAlpha = (0.4 + 0.08 * tier) * twinkle;
+      ctx.drawImage(glow, node.sx - glowRadius, node.sy - glowRadius, glowRadius * 2, glowRadius * 2);
+    }
+
+    // Hub dendrites are 12–20px long and clearly visible at default zoom.
+    if (tier > 0 && isHub) {
+      const branches = 3 + (degree % 3);
+      ctx.save();
+      ctx.strokeStyle = color;
+      ctx.fillStyle = color;
+      ctx.lineWidth = 0.8;
+      ctx.globalAlpha = 0.65 * tier;
+      for (let index = 0; index < branches; index += 1) {
+        const angle =
+          node.phase + (index * Math.PI * 2) / branches + (node.kind === "key" ? 0.35 : 0);
+        const length = 16 + (index % 3) * 2;
+        const endX = node.sx + Math.cos(angle) * length;
+        const endY = node.sy + Math.sin(angle) * length;
+        const midX =
+          node.sx +
+          Math.cos(angle) * length * 0.5 +
+          Math.cos(angle + Math.PI / 2) * length * 0.09;
+        const midY =
+          node.sy +
+          Math.sin(angle) * length * 0.5 +
+          Math.sin(angle + Math.PI / 2) * length * 0.09;
+        ctx.beginPath();
+        ctx.moveTo(
+          node.sx + Math.cos(angle) * node.sr * 0.78,
+          node.sy + Math.sin(angle) * node.sr * 0.78,
+        );
+        ctx.quadraticCurveTo(midX, midY, endX, endY);
+        ctx.stroke();
+        ctx.beginPath();
+        ctx.arc(endX, endY, 0.45, 0, Math.PI * 2);
+        ctx.fill();
+        for (const fork of [-0.5, 0.5]) {
+          ctx.beginPath();
+          ctx.moveTo(endX, endY);
+          ctx.lineTo(
+            endX + Math.cos(angle + fork) * 4,
+            endY + Math.sin(angle + fork) * 4,
+          );
+          ctx.stroke();
+        }
+      }
+      ctx.restore();
+    }
+    if (tier > 0 && !isHub) {
+      ctx.globalAlpha = 0.3 * tier;
+      ctx.strokeStyle = color;
+      ctx.lineWidth = 0.55;
+      ctx.beginPath();
+      ctx.arc(node.sx, node.sy, node.sr + 1.7, 0, Math.PI * 2);
+      ctx.stroke();
+    }
+
+    ctx.globalAlpha =
+      tier === 0 ? (privateKey ? 0.25 : 0.75) : privateKey ? 0.55 : Math.min(1, 0.75 + 0.25 * tier);
+    ctx.fillStyle = color;
     ctx.beginPath();
-    ctx.arc(node.sx, node.sy, node.sr * 3.2, 0, Math.PI * 2);
+    ctx.arc(node.sx, node.sy, privateKey ? Math.max(1.1, node.sr * 0.68) : node.sr, 0, Math.PI * 2);
     ctx.fill();
 
-    ctx.fillStyle = "#0a0f18";
-    ctx.strokeStyle = color;
-    ctx.lineWidth = node.id === focused ? 2.5 : 1.4;
+    if (tier > 0 && node.kind === "conversation") {
+      ctx.fillStyle = "rgba(248, 252, 255, 0.94)";
+      ctx.beginPath();
+      ctx.arc(node.sx, node.sy, Math.max(1.4, node.sr * 0.34), 0, Math.PI * 2);
+      ctx.fill();
+    }
+
+    if (tier > 0 && node.kind === "key" && node.refs.length >= 2) {
+      ctx.strokeStyle = KEY_SHARED;
+      ctx.globalAlpha = 0.5 * tier;
+      ctx.lineWidth = 0.7;
+      ctx.beginPath();
+      ctx.arc(node.sx, node.sy, node.sr + 2.6, 0, Math.PI * 2);
+      ctx.stroke();
+    }
+
+    if (node === state.hovered) {
+      ctx.globalAlpha = 1;
+      ctx.strokeStyle = "#e8f4ff";
+      ctx.lineWidth = 1.1;
+      ctx.beginPath();
+      ctx.arc(node.sx, node.sy, node.sr + 5, 0, Math.PI * 2);
+      ctx.stroke();
+    }
+  }
+
+  // The clicked star last, with an orbit ring.
+  if (state.focused?.visible) {
+    const node = state.focused;
+    const color = starColor(node);
+    ctx.globalAlpha = 1;
+    ctx.fillStyle = color;
     ctx.beginPath();
-    ctx.arc(node.sx, node.sy, Math.max(1.5, node.sr), 0, Math.PI * 2);
+    ctx.arc(node.sx, node.sy, node.sr, 0, Math.PI * 2);
     ctx.fill();
+    if (node.kind === "conversation") {
+      ctx.fillStyle = "rgba(248, 252, 255, 0.94)";
+      ctx.beginPath();
+      ctx.arc(node.sx, node.sy, Math.max(1.4, node.sr * 0.34), 0, Math.PI * 2);
+      ctx.fill();
+    }
+    ctx.strokeStyle = "#e8f4ff";
+    ctx.lineWidth = 1.6;
+    ctx.beginPath();
+    ctx.arc(node.sx, node.sy, node.sr + 7, 0, Math.PI * 2);
     ctx.stroke();
+    if (!REDUCED_MOTION) {
+      ctx.save();
+      ctx.strokeStyle = color;
+      ctx.globalAlpha = 0.75;
+      ctx.lineWidth = 1;
+      ctx.setLineDash([2, 6]);
+      ctx.lineDashOffset = -time * 14;
+      ctx.beginPath();
+      ctx.arc(node.sx, node.sy, node.sr + 11, 0, Math.PI * 2);
+      ctx.stroke();
+      ctx.restore();
+    }
   }
   ctx.globalAlpha = 1;
 
-  // Labels last, and only where they can be read. Without the budget a large
-  // archive turns the canvas into overlapping text.
-  const labelled = nodes
-    .filter((node) => node.visible && node.sr >= LABEL_MIN_RADIUS)
-    .filter((node) => !dimOthers || highlight.has(node.id))
-    .sort((left, right) => right.sr - left.sr)
-    .slice(0, LABEL_BUDGET);
-  ctx.font = '11px ui-monospace, "SFMono-Regular", monospace';
-  ctx.textAlign = "center";
-  ctx.textBaseline = "top";
-  for (const node of labelled) {
-    ctx.fillStyle = "rgba(232, 244, 255, 0.86)";
-    ctx.fillText(nodeLabel(node), node.sx, node.sy + node.sr + 5);
-  }
-
-  if (hovered && hovered.visible) {
-    ctx.strokeStyle = "#e8f4ff";
-    ctx.lineWidth = 1.5;
-    ctx.beginPath();
-    ctx.arc(hovered.sx, hovered.sy, hovered.sr + 4, 0, Math.PI * 2);
-    ctx.stroke();
+  drawLabels(tierOf, Boolean(light), anchors, light?.core);
+  const perf = window.__brainPerf;
+  if (perf) {
+    perf.lastDrawAt = performance.now();
+    perf.lastDrawMs = perf.lastDrawAt - drawStarted;
+    perf.draws.push(perf.lastDrawMs);
+    if (perf.draws.length > 200) perf.draws.shift();
   }
 }
 
-function frame() {
-  draw();
-  requestAnimationFrame(frame);
+function truncateLabel(text: string, maxWidth: number): string {
+  if (ctx.measureText(text).width <= maxWidth) return text;
+  let low = 0;
+  let high = text.length;
+  while (low < high) {
+    const middle = Math.ceil((low + high) / 2);
+    const candidate = `${text.slice(0, middle).trimEnd()}…`;
+    if (ctx.measureText(candidate).width <= maxWidth) low = middle;
+    else high = middle - 1;
+  }
+  return `${text.slice(0, Math.max(1, low)).trimEnd()}…`;
+}
+
+type LabelBox = { x: number; y: number; w: number; h: number };
+
+function wrapLabel(text: string, maxWidth: number, kind: string): string[] {
+  if (kind === "key") return [truncateLabel(text, maxWidth)];
+  const words = text.split(/\\s+/).filter(Boolean);
+  const lines: string[] = [];
+  let line = "";
+  for (const word of words) {
+    const candidate = line ? `${line} ${word}` : word;
+    if (ctx.measureText(candidate).width <= maxWidth || !line) {
+      line = candidate;
+      continue;
+    }
+    lines.push(line);
+    line = word;
+    if (lines.length >= 2) break;
+  }
+  if (line && lines.length < 2) lines.push(line);
+  if (!lines.length) lines.push(truncateLabel(text, maxWidth));
+  if (lines.length > 1) lines[1] = truncateLabel(lines[1]!, maxWidth);
+  return lines;
+}
+
+type LabelPlacement = {
+  node: GraphNode;
+  text: string;
+  box: LabelBox;
+  lines: string[];
+  align: CanvasTextAlign;
+  textX: number;
+  textY: number;
+  alpha: number;
+  font: string;
+  distance: number;
+  leader: boolean;
+};
+
+let lastLabels: LabelPlacement[] = [];
+
+type LabelCache = {
+  key: string;
+  labels: LabelPlacement[];
+  layer: HTMLCanvasElement;
+};
+type AnchorCache = {
+  key: string;
+  anchors: Map<string, { x: number; y: number }>;
+};
+let labelCache: LabelCache | null = null;
+let anchorCache: AnchorCache | null = null;
+
+function graphViewKey(): string {
+  return [
+    view.width,
+    view.height,
+    view.scale,
+    view.ox,
+    view.oy,
+  ].join("|");
+}
+
+function labelCacheKey(light: boolean): string {
+  return [
+    graphViewKey(),
+    state.hovered?.id ?? "",
+    state.focused?.id ?? "",
+    light ? "lit" : "rest",
+  ].join("|");
+}
+
+function currentBundleAnchors(): Map<string, { x: number; y: number }> {
+  const key = graphViewKey();
+  if (anchorCache?.key === key) return anchorCache.anchors;
+  const anchors = bundleAnchors();
+  anchorCache = { key, anchors };
+  return anchors;
+}
+
+function overlapBox(left: LabelBox, right: LabelBox): boolean {
+  return (
+    left.x < right.x + right.w &&
+    left.x + left.w > right.x &&
+    left.y < right.y + right.h &&
+    left.y + left.h > right.y
+  );
+}
+
+/** A label has to sit wholly inside the lateral silhouette with a 16px margin. */
+function labelInsideBrain(box: LabelBox): boolean {
+  if (view.scale <= 0) return false;
+  const margin = 16 / (WORLD * view.scale);
+  const points = [
+    { x: box.x, y: box.y },
+    { x: box.x + box.w, y: box.y },
+    { x: box.x, y: box.y + box.h },
+    { x: box.x + box.w, y: box.y + box.h },
+    { x: box.x + box.w / 2, y: box.y },
+    { x: box.x + box.w, y: box.y + box.h / 2 },
+    { x: box.x + box.w / 2, y: box.y + box.h },
+    { x: box.x, y: box.y + box.h / 2 },
+  ];
+  for (const point of points) {
+    const wx = (point.x - view.ox) / (WORLD * view.scale);
+    const wy = (point.y - view.oy) / (WORLD * view.scale);
+    if (!pointInArtBrain(wx, wy, margin)) return false;
+  }
+  return true;
+}
+
+function labelHitsLink(
+  box: LabelBox,
+  anchors: Map<string, { x: number; y: number }>,
+  light: boolean,
+): boolean {
+  for (const link of links) {
+    if (!link.a.visible || !link.b.visible) continue;
+    if (!light && !link.defaultVisible) continue;
+    const curve = linkCurve(link, anchors);
+    for (let step = 0; step <= 20; step += 1) {
+      const point = linkPoint(link, curve, step / 20);
+      if (
+        point.x >= box.x &&
+        point.x <= box.x + box.w &&
+        point.y >= box.y &&
+        point.y <= box.y + box.h
+      ) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
+function leaderEnd(node: GraphNode, box: LabelBox): { x: number; y: number } {
+  const centerX = box.x + box.w / 2;
+  const centerY = box.y + box.h / 2;
+  const dx = centerX - node.sx;
+  const dy = centerY - node.sy;
+  if (Math.abs(dx) < 1e-6 && Math.abs(dy) < 1e-6) {
+    return { x: centerX, y: centerY };
+  }
+  const tx = Math.abs(dx) < 1e-6 ? Infinity : box.w / 2 / Math.abs(dx);
+  const ty = Math.abs(dy) < 1e-6 ? Infinity : box.h / 2 / Math.abs(dy);
+  const scale = Math.min(tx, ty);
+  return { x: centerX - dx * scale, y: centerY - dy * scale };
+}
+
+function drawLabels(
+  tierOf: (node: GraphNode) => number,
+  light: boolean,
+  anchors: Map<string, { x: number; y: number }>,
+  core?: Set<string>,
+): void {
+  ctx.textBaseline = "top";
+  const cacheKey = labelCacheKey(light);
+  if (labelCache?.key === cacheKey) {
+    lastLabels = labelCache.labels;
+    ctx.drawImage(labelCache.layer, 0, 0, view.width, view.height);
+    return;
+  }
+  const zoomFade = Math.max(
+    0,
+    Math.min(1, (view.scale - LABEL_FADE_START) / (LABEL_FADE_END - LABEL_FADE_START)),
+  );
+  const priority = (node: GraphNode): number => {
+    if (node === state.focused || node === state.hovered) return 10000;
+    if (core?.has(node.id)) return 9000;
+    const tier = tierOf(node);
+    if (tier === 0) return 0;
+    const degree = adjacency.get(node.id)?.size ?? 0;
+    return (node.kind === "conversation" ? 2000 : 1000) + degree * 10 + node.sr;
+  };
+
+  const placed: LabelBox[] = [];
+  // Reserve every visible node so a label can never sit on a circle.
+  for (const node of nodes) {
+    if (!node.visible) continue;
+    const reach = node.sr + 3;
+    placed.push({ x: node.sx - reach, y: node.sy - reach, w: reach * 2, h: reach * 2 });
+  }
+
+  const eligible = nodes
+    .filter((node) => node.visible && tierOf(node) > 0)
+    .filter(
+      (node) =>
+        node.kind === "conversation" ||
+        node === state.focused ||
+        node === state.hovered ||
+        Boolean(core?.has(node.id) && node.kind === "key") ||
+        node.kind === "key",
+    );
+
+  const named = eligible
+    .map((node) => {
+      const forced = node === state.focused || node === state.hovered;
+      const coreKey = Boolean(core?.has(node.id) && node.kind === "key");
+      const alpha = forced
+        ? 1
+        : coreKey
+          ? 0.92
+          : node.kind === "conversation"
+            ? Math.max(0.82, zoomFade)
+            : Math.max(0.72, zoomFade) * (node.refs.length >= 2 ? 1 : 0.86);
+      return { node, alpha };
+    })
+    .filter((item) => item.alpha > 0.02)
+    .sort((left, right) => priority(right.node) - priority(left.node));
+
+  const selected: LabelPlacement[] = [];
+  for (const { node, alpha } of named) {
+    if (!light && selected.length >= MAX_LABELS) break;
+    const fontSize = node.kind === "conversation" ? 13 : 10;
+    ctx.font = node.kind === "conversation" ? `${fontSize}px ${SERIF}` : `${fontSize}px ${MONO}`;
+    const widths = node.kind === "conversation" ? [280, 240, 200] : [300, 250, 200];
+    let chosen: {
+      text: string;
+      lines: string[];
+      box: LabelBox;
+      align: CanvasTextAlign;
+      textX: number;
+      distance: number;
+    } | null = null;
+
+    for (const maxWidth of widths) {
+      const source =
+        node.label.length > 40
+          ? `${node.label.slice(0, 40).trimEnd()}…`
+          : node.label;
+      const lines = wrapLabel(source, maxWidth, node.kind);
+      const text = lines.join(" ");
+      const width = Math.max(...lines.map((line) => ctx.measureText(line).width));
+      const boxW = width + 6;
+      const boxH = lines.length * fontSize + (lines.length - 1) * 2 + 6;
+      const candidates: Array<{
+        text: string;
+        lines: string[];
+        box: LabelBox;
+        align: CanvasTextAlign;
+        textX: number;
+        distance: number;
+      }> = [];
+      // Nearest first. A wider free ring is searched only after the close
+      // spots have failed; the final leader makes distant placements explicit.
+      for (const distance of [3, 7, 12, 18, 26, 36, 48, 62, 78, 96, 120, 150]) {
+        const offset = node.sr + distance;
+        const centerY = node.sy - boxH / 2;
+        const right: LabelBox = {
+          x: node.sx + offset,
+          y: centerY,
+          w: boxW,
+          h: boxH,
+        };
+        const left: LabelBox = {
+          x: node.sx - offset - boxW,
+          y: centerY,
+          w: boxW,
+          h: boxH,
+        };
+        const above: LabelBox = {
+          x: node.sx - boxW / 2,
+          y: node.sy - offset - boxH,
+          w: boxW,
+          h: boxH,
+        };
+        const below: LabelBox = {
+          x: node.sx - boxW / 2,
+          y: node.sy + offset,
+          w: boxW,
+          h: boxH,
+        };
+        for (const [box, align, textX] of [
+          [right, "left", right.x + 3],
+          [left, "right", left.x + left.w - 3],
+          [above, "center", above.x + above.w / 2],
+          [below, "center", below.x + below.w / 2],
+        ] as const) {
+          if (!labelInsideBrain(box)) continue;
+          if (placed.some((other) => overlapBox(box, other))) continue;
+          if (labelHitsLink(box, anchors, light)) continue;
+          candidates.push({
+            text,
+            lines,
+            box,
+            align: align as CanvasTextAlign,
+            textX,
+            distance,
+          });
+        }
+      }
+      if (candidates.length) {
+        candidates.sort((left, right) => left.distance - right.distance);
+        chosen = candidates[0]!;
+        break;
+      }
+    }
+    if (!chosen && node.kind === "conversation") {
+      const maxWidth = widths[0]!;
+      const source =
+        node.label.length > 40
+          ? `${node.label.slice(0, 40).trimEnd()}…`
+          : node.label;
+      const lines = wrapLabel(source, maxWidth, node.kind);
+      const boxW = Math.max(...lines.map((line) => ctx.measureText(line).width)) + 6;
+      const boxH = lines.length * fontSize + (lines.length - 1) * 2 + 6;
+      const minX = (ART_BRAIN.cx - ART_BRAIN.rx) * WORLD * view.scale + view.ox;
+      const maxX = (ART_BRAIN.cx + ART_BRAIN.rx) * WORLD * view.scale + view.ox;
+      const minY = (ART_BRAIN.cy - ART_BRAIN.ry) * WORLD * view.scale + view.oy;
+      const maxY = (ART_BRAIN.cy + ART_BRAIN.ry) * WORLD * view.scale + view.oy;
+      let best: { box: LabelBox; distance: number } | null = null;
+      for (let y = minY + 8; y <= maxY - boxH - 8; y += 8) {
+        for (let x = minX + 8; x <= maxX - boxW - 8; x += 12) {
+          const box = { x, y, w: boxW, h: boxH };
+          if (!labelInsideBrain(box)) continue;
+          if (placed.some((other) => overlapBox(box, other))) continue;
+          if (labelHitsLink(box, anchors, light)) continue;
+          const distance = Math.hypot(x + boxW / 2 - node.sx, y + boxH / 2 - node.sy);
+          if (!best || distance < best.distance) best = { box, distance };
+        }
+      }
+      if (best) {
+        chosen = {
+          text: lines.join(" "),
+          lines,
+          box: best.box,
+          align: "left",
+          textX: best.box.x + 3,
+          distance: best.distance,
+        };
+      }
+    }
+    if (!chosen) continue;
+
+    placed.push(chosen.box);
+    selected.push({
+      node,
+      text: chosen.text,
+      lines: chosen.lines,
+      box: chosen.box,
+      align: chosen.align,
+      textX: chosen.textX,
+      textY: chosen.box.y + 2,
+      alpha,
+      font:
+        node.kind === "conversation"
+          ? `${fontSize}px ${SERIF}`
+          : `${fontSize}px ${MONO}`,
+      distance: chosen.distance,
+      leader: chosen.distance > LABEL_LEADER_DISTANCE,
+    });
+  }
+  const layer = document.createElement("canvas");
+  layer.width = Math.max(1, Math.ceil(view.width * view.dpr));
+  layer.height = Math.max(1, Math.ceil(view.height * view.dpr));
+  const layerCtx = layer.getContext("2d")!;
+  layerCtx.setTransform(view.dpr, 0, 0, view.dpr, 0, 0);
+  layerCtx.textBaseline = "top";
+  renderLabelPlacements(selected, layerCtx);
+  labelCache = { key: cacheKey, labels: selected, layer };
+  lastLabels = selected;
+  ctx.drawImage(layer, 0, 0, view.width, view.height);
+}
+
+function renderLabelPlacements(
+  selected: LabelPlacement[],
+  target: CanvasRenderingContext2D = ctx,
+): void {
+  target.save();
+  // Leaders are drawn before the label backgrounds so text stays crisp.
+  target.strokeStyle = "rgba(190, 208, 224, 0.6)";
+  target.lineWidth = 1;
+  for (const item of selected) {
+    if (!item.leader) continue;
+    const end = leaderEnd(item.node, item.box);
+    const dx = end.x - item.node.sx;
+    const dy = end.y - item.node.sy;
+    const length = Math.hypot(dx, dy) || 1;
+    const startX = item.node.sx + (dx / length) * (item.node.sr + 1);
+    const startY = item.node.sy + (dy / length) * (item.node.sr + 1);
+    target.beginPath();
+    target.moveTo(startX, startY);
+    target.lineTo(end.x, end.y);
+    target.stroke();
+  }
+
+  for (const item of selected) {
+    const { node, box } = item;
+    target.shadowBlur = 0;
+    target.globalAlpha = 0.72;
+    target.fillStyle = "#04060b";
+    target.fillRect(box.x - 1, box.y - 1, box.w + 2, box.h + 2);
+    target.font = item.font;
+    target.shadowBlur = 0;
+    target.globalAlpha = item.alpha;
+    target.textAlign = item.align;
+    target.fillStyle =
+      node.kind === "conversation"
+        ? "#e8f4ff"
+        : node.refs.length >= 2
+          ? KEY_SHARED
+          : "#9aa9b8";
+    const lineHeight = Number.parseFloat(item.font);
+    item.lines.forEach((line, index) => {
+      target.fillText(line, item.textX, item.textY + index * (lineHeight + 2));
+    });
+    target.globalAlpha = 1;
+  }
+  target.restore();
+  target.globalAlpha = 1;
+}
+
+type DebugSnapshot = {
+  width: number;
+  height: number;
+  scale: number;
+  nodes: Array<{ id: string; kind: string; x: number; y: number; r: number }>;
+  labels: Array<{
+    id: string;
+    text: string;
+    x: number;
+    y: number;
+    w: number;
+    h: number;
+    distance: number;
+    leader: boolean;
+    inside: boolean;
+  }>;
+  links: Array<{
+    a: string;
+    b: string;
+    defaultVisible: boolean;
+    points: Array<{ x: number; y: number }>;
+  }>;
+};
+
+function brainDebug(): DebugSnapshot {
+  const anchors = currentBundleAnchors();
+  const visibleLinks = links.filter((link) =>
+    link.a.visible || link.b.visible,
+  );
+  return {
+    width: view.width,
+    height: view.height,
+    scale: view.scale,
+    nodes: nodes
+      .filter((node) => node.visible)
+      .map((node) => ({
+        id: node.id,
+        kind: node.kind,
+        x: node.sx,
+        y: node.sy,
+        r: node.sr,
+      })),
+    labels: lastLabels.map((item) => ({
+      id: item.node.id,
+      text: item.text,
+      x: item.box.x,
+      y: item.box.y,
+      w: item.box.w,
+      h: item.box.h,
+      distance: item.distance,
+      leader: item.leader,
+      inside: labelInsideBrain(item.box),
+    })),
+    links: visibleLinks.map((link) => {
+      const curve = linkCurve(link, anchors);
+      return {
+        a: link.a.id,
+        b: link.b.id,
+        defaultVisible: link.defaultVisible,
+        points: Array.from({ length: 21 }, (_, index) => linkPoint(link, curve, index / 20)),
+      };
+    }),
+  };
+}
+
+type BrainPerf = {
+  draws: number[];
+  lastDrawAt: number;
+  lastDrawMs: number;
+};
+
+declare global {
+  interface Window {
+    __brainDebug?: () => DebugSnapshot;
+    __brainPerf?: BrainPerf;
+  }
+}
+window.__brainDebug = brainDebug;
+window.__brainPerf = { draws: [], lastDrawAt: 0, lastDrawMs: 0 };
+
+let renderQueued = false;
+
+/** Repaint only when something changed; the graph is otherwise idle. */
+function scheduleRender(): void {
+  if (renderQueued) return;
+  renderQueued = true;
+  requestAnimationFrame(() => {
+    renderQueued = false;
+    draw();
+  });
 }
 
 function nodeAt(px: number, py: number): GraphNode | null {
@@ -324,247 +1751,560 @@ function nodeAt(px: number, py: number): GraphNode | null {
   for (const node of nodes) {
     if (!node.visible) continue;
     const distance = Math.hypot(node.sx - px, node.sy - py);
-    // A 12px minimum target keeps a tiny node reachable on a trackpad.
-    if (distance <= Math.max(node.sr + 4, 12) && distance < bestDistance) {
+    // A 12px target keeps a tiny node reachable; conversations win ties.
+    const reach = Math.max(node.sr + 4, 12);
+    const score = distance - (node.kind === "conversation" ? 4 : 0);
+    if (distance <= reach && score < bestDistance) {
       best = node;
-      bestDistance = distance;
+      bestDistance = score;
     }
   }
   return best;
 }
 
-/** How much of a summary the tooltip shows before it offers the rest. */
-const TIP_SUMMARY_CHARS = 420;
+/* ---------- tooltip ---------- */
 
-/**
- * The start of a summary, cut on a boundary.
- *
- * A raw character slice ends mid-word ("DCDCs (Direct"), and a CSS line clamp
- * hides the rest with no way to reach it. This cuts at the last sentence end,
- * or failing that the last space, and says how much was left out.
- */
-function summaryExcerpt(text: string): string {
-  const flat = text.replace(/\s+/g, " ").trim();
-  if (flat.length <= TIP_SUMMARY_CHARS) return flat;
-  const head = flat.slice(0, TIP_SUMMARY_CHARS);
-  const sentence = Math.max(
-    head.lastIndexOf(". "),
-    head.lastIndexOf("? "),
-    head.lastIndexOf("! "),
-  );
-  const cut = sentence > TIP_SUMMARY_CHARS / 2 ? sentence + 1 : head.lastIndexOf(" ");
-  const kept = cut > 0 ? head.slice(0, cut) : head;
-  return `${kept} … (+${flat.length - kept.length} chars, double-click to read)`;
-}
-
-function showTip(node: GraphNode, x: number, y: number) {
-  tip.innerHTML = "";
-  const title = document.createElement("div");
-  title.className = "neural-tip-title";
-  const from = fmtDate(node.started_at);
-  const to = node.ended_at ? fmtDate(node.ended_at).slice(11) : null;
-  title.textContent = to && to !== from.slice(11) ? `${from} → ${to}` : from;
-  const meta = document.createElement("div");
-  meta.className = "neural-tip-meta";
-  const parts = [];
-  if (node.duration_s) parts.push(`${Math.round(node.duration_s)} s`);
-  parts.push(`${node.segments} keys`);
-  parts.push(`topic: ${node.clusterLabel}`);
-  meta.textContent = parts.join(" · ");
-  tip.append(title, meta);
-  if (node.summary) {
-    const body = document.createElement("div");
-    body.className = "neural-tip-body";
-    body.textContent = summaryExcerpt(node.summary);
-    tip.appendChild(body);
+function showTip(node: GraphNode, x: number, y: number): void {
+  tip.replaceChildren();
+  if (node.kind === "conversation") {
+    tip.append(
+      el("div", { class: "name", text: node.label }),
+      el("div", {
+        class: "meta",
+        text:
+          `${node.cluster ?? "unfiled"} · ` +
+          `${node.started_at ? node.started_at.slice(0, 16).replace("T", " ") : "?"} · ` +
+          `${fmtDuration(node.duration_s)} · ${adjacency.get(node.id)?.size ?? 0} keys`,
+      }),
+    );
+  } else {
+    tip.append(
+      el("div", { class: "name", text: node.label }),
+      el("div", {
+        class: "meta",
+        text:
+          `search key · ${node.refs.length} conversation${node.refs.length === 1 ? "" : "s"}` +
+          (node.refs.length >= 2 ? " · shared" : ""),
+      }),
+    );
   }
   tip.classList.add("show");
-  // Keep the tip inside the canvas so it never clips at the right edge.
   const rect = tip.getBoundingClientRect();
-  const left = Math.min(x + 16, width - rect.width - 12);
-  const top = Math.min(y + 16, height - rect.height - 12);
-  tip.style.left = `${Math.max(8, left)}px`;
-  tip.style.top = `${Math.max(8, top)}px`;
+  tip.style.left = `${Math.max(8, Math.min(x + 14, view.width - rect.width - 10))}px`;
+  tip.style.top = `${Math.max(8, Math.min(y + 14, view.height - rect.height - 10))}px`;
 }
 
-function hideTip() {
+function hideTip(): void {
   tip.classList.remove("show");
 }
 
-function setFocus(id: string | null) {
-  focused = id;
-  clearFocus.classList.toggle("hidden", id === null);
+/* ---------- panel ---------- */
+
+function openPanel(node: GraphNode): void {
+  panel.style.setProperty(
+    "--panel-accent",
+    node.kind === "key" ? (node.refs.length >= 2 ? KEY_SHARED : "#8294a8") : clusterColor(node.cluster),
+  );
+  const section = (heading: string, ...content: unknown[]): HTMLElement =>
+    el("section", { class: "panel-section" }, el("h3", { text: heading }), ...content);
+
+  if (node.kind === "key") {
+    const mentions = node.refs
+      .map((id) => nodeById.get(`c:${id}`))
+      .filter((other): other is GraphNode => Boolean(other))
+      .sort((left, right) => (right.started_at ?? "").localeCompare(left.started_at ?? ""));
+    panelBody.replaceChildren(
+      el(
+        "div",
+        {},
+        el("div", {
+          class: "eyebrow",
+          text: `search key · ${mentions.length} conversation${mentions.length === 1 ? "" : "s"}`,
+        }),
+        el("h2", { text: node.label }),
+      ),
+      section(
+        "Mentioned in",
+        el(
+          "ul",
+          { class: "related" },
+          mentions.map((other) =>
+            el(
+              "li",
+              {},
+              el(
+                "button",
+                { type: "button", onclick: () => setFocus(other) },
+                el("span", { text: other.label }),
+                el("span", {
+                  class: "shares",
+                  text:
+                    `${other.started_at ? other.started_at.slice(0, 16).replace("T", " ") : "?"} · ` +
+                    fmtDuration(other.duration_s),
+                }),
+              ),
+            ),
+          ),
+        ),
+      ),
+    );
+  } else {
+    const id = node.refs[0]!;
+    panelBody.replaceChildren(
+      el(
+        "div",
+        {},
+        el("div", { class: "eyebrow", text: node.cluster ?? "unfiled" }),
+        el("h2", { text: node.label }),
+      ),
+      el("div", { class: "panel-loading", text: "loading…" }),
+    );
+    void loadConversation(id, node);
+  }
+  panel.classList.add("open");
+  backdrop.classList.add("open");
+  backdrop.setAttribute("aria-hidden", "false");
+  document.body.classList.add("panel-open");
+  panel.setAttribute("aria-hidden", "false");
+  panel.scrollTop = 0;
 }
 
-async function openConversation(sessionId: string) {
-  drawer.classList.add("open");
-  drawer.setAttribute("aria-hidden", "false");
-  drawerBody.innerHTML = "";
-  const loading = document.createElement("div");
-  loading.className = "drawer-loading";
-  loading.textContent = "loading…";
-  drawerBody.appendChild(loading);
+/** Fill the open panel for a conversation. A late reply for a closed panel is dropped. */
+async function loadConversation(id: string, node: GraphNode): Promise<void> {
   try {
-    const response = await fetch(`/api/conversation/${encodeURIComponent(sessionId)}`);
+    const response = await fetch(`/api/conversation/${encodeURIComponent(id)}`);
     if (!response.ok) throw new Error(`HTTP ${response.status}`);
     const row = (await response.json()) as Conversation;
-    renderConversation(row);
+    if (state.focused !== node) return;
+    renderConversation(row, node);
   } catch (error) {
-    drawerBody.innerHTML = "";
-    const failed = document.createElement("div");
-    failed.className = "drawer-error";
-    failed.textContent = `Could not load that conversation: ${String(error)}`;
-    drawerBody.appendChild(failed);
+    if (state.focused !== node) return;
+    panelBody.replaceChildren(
+      el(
+        "div",
+        {},
+        el("div", { class: "eyebrow", text: node.cluster ?? "unfiled" }),
+        el("h2", { text: node.label }),
+      ),
+      el("div", { class: "panel-error", text: `Could not load that conversation: ${String(error)}` }),
+    );
   }
 }
 
-function renderConversation(row: Conversation) {
-  drawerBody.innerHTML = "";
+function renderConversation(row: Conversation, node: GraphNode): void {
+  const section = (heading: string, ...content: unknown[]): HTMLElement =>
+    el("section", { class: "panel-section" }, el("h3", { text: heading }), ...content);
 
-  const head = document.createElement("div");
-  head.className = "drawer-head";
-  const eyebrow = document.createElement("div");
-  eyebrow.className = "eyebrow";
-  eyebrow.textContent = fmtDate(row.started_at);
-  const title = document.createElement("h2");
-  title.textContent = row.id;
-  head.append(eyebrow, title);
-
-  const facts = document.createElement("dl");
-  facts.className = "drawer-facts";
-  const add = (label: string, value: string | null | undefined) => {
+  const facts = el("dl", { class: "panel-facts" });
+  const fact = (label: string, value: string | null | undefined): void => {
     if (!value) return;
-    const dt = document.createElement("dt");
-    dt.textContent = label;
-    const dd = document.createElement("dd");
-    dd.textContent = value;
-    facts.append(dt, dd);
+    facts.append(el("dt", { text: label }), el("dd", { text: value }));
   };
-  add("duration", row.duration_s ? `${Math.round(row.duration_s)} s` : null);
-  add("device", row.device);
-  add("model", row.model);
-  add("language", row.language);
-  add("audio", row.audio);
+  fact("when", fmtWhen(row.started_at, row.ended_at));
+  fact("duration", fmtDuration(row.duration_s));
 
-  drawerBody.append(head, facts);
-
-  if (row.keys?.length) {
-    const keys = document.createElement("div");
-    keys.className = "drawer-keys";
-    for (const key of row.keys) {
-      const chip = document.createElement("span");
-      chip.className = "key-chip";
-      chip.textContent = key;
-      keys.appendChild(chip);
+  // Related conversations, ranked by how many keys they share, with the keys
+  // named. Read from the graph, so it needs nothing the panel has not fetched.
+  const keys = row.keys ?? [];
+  const shared = new Set<string>();
+  const ties = new Map<string, { other: GraphNode; keys: string[] }>();
+  for (const keyId of adjacency.get(node.id) ?? []) {
+    const keyNode = nodeById.get(keyId)!;
+    if ((adjacency.get(keyId)?.size ?? 0) < 2) continue;
+    shared.add(keyNode.label.toLowerCase());
+    for (const otherId of adjacency.get(keyId)!) {
+      if (otherId === node.id) continue;
+      const tie = ties.get(otherId) ?? { other: nodeById.get(otherId)!, keys: [] };
+      tie.keys.push(keyNode.label);
+      ties.set(otherId, tie);
     }
-    drawerBody.appendChild(keys);
   }
+  const related = [...ties.values()].sort((left, right) => right.keys.length - left.keys.length);
 
-  const section = (heading: string, body: string) => {
-    const wrap = document.createElement("section");
-    wrap.className = "drawer-section";
-    const h = document.createElement("h3");
-    h.textContent = heading;
-    const p = document.createElement("p");
-    p.textContent = body;
-    wrap.append(h, p);
-    return wrap;
-  };
-  if (row.summary) drawerBody.appendChild(section("Summary", row.summary));
-  if (row.transcript) {
-    drawerBody.appendChild(section("Transcript", row.transcript));
+  const topics = row.topics ?? [];
+  const entities = row.entities ?? [];
+  const decisions = row.decisions ?? [];
+  const questions = row.questions ?? [];
+  const chipRow = (values: string[]): HTMLElement =>
+    el(
+      "div",
+      { class: "chips" },
+      values.map((value) => el("span", { class: "chip", text: value })),
+    );
+  const briefGroup = (label: string, values: string[]): HTMLElement | null =>
+    values.length
+      ? el(
+          "div",
+          { class: "brief-group" },
+          el("span", { class: "brief-label", text: label }),
+          chipRow(values),
+        )
+      : null;
+  const hasBrief = Boolean(row.gist || topics.length || entities.length);
+  const brief = hasBrief
+    ? el(
+        "div",
+        { class: "brief" },
+        row.gist ? el("p", { class: "summary-lead brief-gist", text: row.gist }) : null,
+        briefGroup("Topics", topics),
+        briefGroup("Entities", entities),
+      )
+    : null;
+  const briefList = (values: string[]): HTMLElement =>
+    el(
+      "ul",
+      { class: "brief-list" },
+      values.map((value) => el("li", { text: value })),
+    );
+  const keyChips =
+    topics.length || entities.length
+      ? null
+      : el(
+          "div",
+          { class: "chips" },
+          keys.map((key) =>
+            el("span", {
+              class: `chip${shared.has(key.toLowerCase()) ? " shared" : ""}`,
+              text: key,
+            }),
+          ),
+        );
+
+  const parts: Array<HTMLElement | null> = [
+    el(
+      "div",
+      {},
+      el("div", { class: "eyebrow", text: `${node.cluster ?? "unfiled"} · ${row.status}` }),
+      el("h2", { text: node.label }),
+    ),
+    facts,
+    brief,
+    decisions.length ? section("Decisions", briefList(decisions)) : null,
+    questions.length ? section("Open questions", briefList(questions)) : null,
+    keyChips,
+    row.summary ? section("Summary", summaryBlock(row.summary, !row.gist)) : null,
+    row.transcript ? section("Transcript", transcriptBlock(row.transcript)) : null,
+    section(
+      "Related — by shared search keys",
+      related.length
+        ? el(
+            "ul",
+            { class: "related" },
+            related.map((tie) =>
+              el(
+                "li",
+                {},
+                el(
+                  "button",
+                  { type: "button", onclick: () => setFocus(tie.other) },
+                  el("span", { text: tie.other.label }),
+                  el("span", {
+                    class: "shares",
+                    text:
+                      `${tie.other.started_at ? tie.other.started_at.slice(0, 16).replace("T", " ") : "?"} · ` +
+                      `${fmtDuration(tie.other.duration_s)} · shares: ${tie.keys.join(", ")}`,
+                  }),
+                ),
+              ),
+            ),
+          )
+        : el("p", {
+            class: "cut",
+            text: "No other conversation shares a search key with this one.",
+          }),
+    ),
+  ];
+  panelBody.replaceChildren(...parts.filter((part): part is HTMLElement => part !== null));
+}
+
+function closePanel(): void {
+  panel.classList.remove("open");
+  backdrop.classList.remove("open");
+  backdrop.setAttribute("aria-hidden", "true");
+  document.body.classList.remove("panel-open");
+  panel.setAttribute("aria-hidden", "true");
+}
+
+function setFocus(node: GraphNode | null): void {
+  state.focused = node;
+  // The panel says everything the tooltip would, and the tooltip would sit on
+  // top of the ring that marks the clicked node.
+  hideTip();
+  if (node) {
+    openPanel(node);
+  } else {
+    closePanel();
+  }
+  scheduleRender();
+}
+
+/* ---------- ask memory bank ---------- */
+
+function openAsk(): void {
+  askOpen = true;
+  askPanel.classList.add("open");
+  askPanel.setAttribute("aria-hidden", "false");
+  askScrim.classList.add("open");
+  askScrim.setAttribute("aria-hidden", "false");
+  askLaunch.classList.add("open");
+  askLaunch.setAttribute("aria-expanded", "true");
+  askLog.scrollTop = askLog.scrollHeight;
+  window.setTimeout(() => {
+    if (askOpen && !askBusy) askInput.focus({ preventScroll: true });
+  }, 180);
+}
+
+function closeAsk(): void {
+  if (!askOpen) return;
+  askOpen = false;
+  askPanel.classList.remove("open");
+  askPanel.setAttribute("aria-hidden", "true");
+  askScrim.classList.remove("open");
+  askScrim.setAttribute("aria-hidden", "true");
+  askLaunch.classList.remove("open");
+  askLaunch.setAttribute("aria-expanded", "false");
+  askLaunch.focus({ preventScroll: true });
+}
+
+function scrollAsk(): void {
+  askLog.scrollTop = askLog.scrollHeight;
+}
+
+function appendAskCopy(role: "user" | "assistant", text: string, error = false): HTMLElement {
+  const copy = el("div", {
+    class: `ask-copy${error ? " ask-error" : ""}`,
+    text,
+  });
+  const message = el(
+    "div",
+    { class: `ask-message ask-${role}` },
+    role === "assistant"
+      ? el("div", { class: "ask-speaker", text: "memory bank" })
+      : null,
+    copy,
+  );
+  askLog.append(message);
+  askLog.classList.add("has-messages");
+  scrollAsk();
+  return message;
+}
+
+function appendAskThinking(): HTMLElement {
+  const message = el(
+    "div",
+    { class: "ask-message ask-assistant" },
+    el("div", { class: "ask-speaker", text: "memory bank" }),
+    el(
+      "div",
+      { class: "ask-thinking" },
+      el("span", { class: "dot" }),
+      el("span", { class: "dot" }),
+      el("span", { class: "dot" }),
+      el("span", { text: "walking the tree…" }),
+    ),
+  );
+  askLog.append(message);
+  askLog.classList.add("has-messages");
+  scrollAsk();
+  return message;
+}
+
+function appendAskAnswer(result: AskResult): void {
+  const message = el(
+    "div",
+    { class: "ask-message ask-assistant" },
+    el("div", { class: "ask-speaker", text: "memory bank" }),
+    el("div", { class: "ask-copy", text: result.answer || "No answer returned." }),
+  );
+  const sources = result.sessions.map((id, index) => {
+    const node = nodeById.get(`c:${id}`);
+    const title = node?.label ?? id;
+    const meta = node
+      ? `${node.started_at ? node.started_at.slice(0, 16).replace("T", " ") : "?"} · ${fmtDuration(node.duration_s)}`
+      : "source conversation";
+    const content = [
+      el("span", { class: "ask-source-index", text: `[${index + 1}]` }),
+      el(
+        "span",
+        { class: "ask-source-copy" },
+        el("span", { class: "ask-source-title", text: title }),
+        el("span", { class: "ask-source-meta", text: meta }),
+      ),
+    ];
+    if (!node) return el("div", { class: "ask-source" }, ...content);
+    const target = node;
+    return el(
+      "button",
+      {
+        type: "button",
+        class: "ask-source",
+        onclick: () => {
+          closeAsk();
+          setFocus(target);
+        },
+      },
+      ...content,
+    );
+  });
+  if (sources.length) {
+    message.append(
+      el(
+        "div",
+        { class: "ask-sources" },
+        el("div", { class: "ask-sources-label", text: "sources" }),
+        ...sources,
+      ),
+    );
+  }
+  askLog.append(message);
+  const top =
+    message.getBoundingClientRect().top -
+    askLog.getBoundingClientRect().top +
+    askLog.scrollTop;
+  askLog.scrollTop = Math.max(0, top - 8);
+}
+
+async function sendAsk(query: string): Promise<void> {
+  const text = query.trim();
+  if (!text || askBusy) return;
+  askBusy = true;
+  askPanel.classList.add("busy");
+  askInput.disabled = true;
+  askSend.disabled = true;
+  askStatus.textContent = "walking the tree · verifying transcripts";
+  appendAskCopy("user", text);
+  const thinking = appendAskThinking();
+  try {
+    const response = await fetch("/api/ask", {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ query: text }),
+    });
+    const payload = (await response.json()) as Partial<AskResult> & {
+      error?: string;
+      detail?: string;
+    };
+    if (!response.ok) {
+      throw new Error(payload.detail ?? payload.error ?? `HTTP ${response.status}`);
+    }
+    thinking.remove();
+    const result = payload as AskResult;
+    appendAskAnswer(result);
+    askStatus.textContent = result.exhausted
+      ? `no verified transcript · ${result.considered.length} nodes considered`
+      : `${result.sessions.length} source${result.sessions.length === 1 ? "" : "s"} · ` +
+        `${result.considered.length} nodes considered`;
+  } catch (error) {
+    thinking.remove();
+    appendAskCopy(
+      "assistant",
+      `I couldn’t reach the memory tree: ${String(error)}`,
+      true,
+    );
+    askStatus.textContent = "ask failed";
+  } finally {
+    askBusy = false;
+    askPanel.classList.remove("busy");
+    askInput.disabled = false;
+    askSend.disabled = false;
+    askInput.style.height = "";
+    if (askOpen) askInput.focus({ preventScroll: true });
   }
 }
 
-function closeDrawer() {
-  drawer.classList.remove("open");
-  drawer.setAttribute("aria-hidden", "true");
+function resizeAskInput(): void {
+  askInput.style.height = "auto";
+  askInput.style.height = `${Math.min(askInput.scrollHeight, 120)}px`;
 }
 
-async function checkHealth() {
+/* ---------- health ---------- */
+
+async function checkHealth(): Promise<void> {
   try {
     const response = await fetch("/health");
     if (!response.ok) throw new Error(`health ${response.status}`);
-    await response.json();
-    status.classList.remove("bad");
-    status.classList.add("ok");
-    statusText.textContent = "online";
+    const body = (await response.json()) as { answer?: boolean };
+    statusDot.classList.remove("bad");
+    statusDot.classList.add("ok");
+    statusText.textContent = body.answer ? "archive online" : "graph only";
+    askLaunch.classList.toggle("unavailable", !body.answer);
+    askLaunch.title = body.answer
+      ? "Query your memory bank"
+      : "Language model unavailable; start bun run dev with the model";
   } catch {
-    status.classList.remove("ok");
-    status.classList.add("bad");
+    statusDot.classList.remove("ok");
+    statusDot.classList.add("bad");
     statusText.textContent = "offline";
+    askLaunch.classList.add("unavailable");
   }
 }
 
-async function load() {
+async function load(): Promise<void> {
   try {
     const response = await fetch("/api/neural");
     if (!response.ok) throw new Error(`neural ${response.status}`);
-    data = (await response.json()) as NeuralData;
+    build((await response.json()) as NeuralData);
+    labelCache = null;
+    anchorCache = null;
   } catch (error) {
-    graphCount.textContent = "graph unavailable";
-    status.classList.remove("ok");
-    status.classList.add("bad");
+    count.textContent = "graph unavailable";
+    statusDot.classList.remove("ok");
+    statusDot.classList.add("bad");
     statusText.textContent = "offline";
     console.error(error);
     return;
   }
-  build();
   fit();
-  graphCount.textContent = `${data.nodes.length} conversations · ${data.links.length} links · ${data.clusters.length} topics`;
+  count.textContent =
+    `${totalConversations} conversations · ${totalKeys} keys · ` +
+    `${totalLinks} links`;
 }
 
+/* ---------- input ---------- */
+
 canvas.addEventListener("mousedown", (event) => {
-  dragging = true;
-  dragMoved = false;
-  dragStartX = event.offsetX;
-  dragStartY = event.offsetY;
-  dragOriginX = offsetX;
-  dragOriginY = offsetY;
+  drag = { x: event.offsetX, y: event.offsetY, ox: view.ox, oy: view.oy, moved: false };
 });
 
 window.addEventListener("mousemove", (event) => {
-  if (dragging) {
-    const dx = event.clientX - canvas.getBoundingClientRect().left - dragStartX;
-    const dy = event.clientY - canvas.getBoundingClientRect().top - dragStartY;
-    if (Math.hypot(dx, dy) > 4) dragMoved = true;
-    offsetX = dragOriginX + dx;
-    offsetY = dragOriginY + dy;
+  const rect = canvas.getBoundingClientRect();
+  const x = event.clientX - rect.left;
+  const y = event.clientY - rect.top;
+  if (drag) {
+    const dx = x - drag.x;
+    const dy = y - drag.y;
+    if (Math.hypot(dx, dy) > 4) drag.moved = true;
+    view.ox = drag.ox + dx;
+    view.oy = drag.oy + dy;
+    hideTip();
+    scheduleRender();
+    return;
+  }
+  if (event.target !== canvas) {
+    if (state.hovered) {
+      state.hovered = null;
+      scheduleRender();
+    }
     hideTip();
     return;
   }
-  if (event.target !== canvas) return;
-  const node = nodeAt(event.offsetX, event.offsetY);
-  if (node !== hovered) {
-    hovered = node;
+  const node = nodeAt(x, y);
+  if (node !== state.hovered) {
+    state.hovered = node;
     canvas.style.cursor = node ? "pointer" : "grab";
+    scheduleRender();
   }
-  if (node) showTip(node, event.offsetX, event.offsetY);
+  if (node) showTip(node, x, y);
   else hideTip();
 });
 
 window.addEventListener("mouseup", (event) => {
-  if (!dragging) return;
-  dragging = false;
-  if (dragMoved || event.target !== canvas) return;
+  if (!drag) return;
+  const moved = drag.moved;
+  drag = null;
+  if (moved || event.target !== canvas) return;
   const node = nodeAt(event.offsetX, event.offsetY);
-  if (!node) {
-    setFocus(null);
-    return;
-  }
-  // A short delay separates a single click from a double click.
-  clearTimeout(clickTimer);
-  clickTimer = setTimeout(() => {
-    clickTimer = undefined;
-    setFocus(node.id);
-  }, 220);
-});
-
-canvas.addEventListener("dblclick", (event) => {
-  clearTimeout(clickTimer);
-  clickTimer = undefined;
-  const node = nodeAt(event.offsetX, event.offsetY);
-  if (node) openConversation(node.id);
+  setFocus(node && node !== state.focused ? node : null);
 });
 
 canvas.addEventListener(
@@ -572,27 +2312,62 @@ canvas.addEventListener(
   (event) => {
     event.preventDefault();
     zoomAt(event.offsetX, event.offsetY, event.deltaY < 0 ? 1.15 : 1 / 1.15);
+    hideTip();
   },
   { passive: false },
 );
 
-$("#zoom-in").addEventListener("click", () => zoomAt(width / 2, height / 2, 1.3));
-$("#zoom-out").addEventListener("click", () => zoomAt(width / 2, height / 2, 1 / 1.3));
-$("#zoom-reset").addEventListener("click", fit);
-clearFocus.addEventListener("click", () => setFocus(null));
-$("#drawer-close").addEventListener("click", closeDrawer);
+$("zoom-in").addEventListener("click", () => zoomAt(view.width / 2, view.height / 2, 1.3));
+$("zoom-out").addEventListener("click", () => zoomAt(view.width / 2, view.height / 2, 1 / 1.3));
+$("zoom-fit").addEventListener("click", fit);
+$("panel-close").addEventListener("click", () => setFocus(null));
+backdrop.addEventListener("click", () => setFocus(null));
+
+askLaunch.addEventListener("click", () => {
+  if (askOpen) closeAsk();
+  else openAsk();
+});
+askClose.addEventListener("click", closeAsk);
+askScrim.addEventListener("click", closeAsk);
+askForm.addEventListener("submit", (event) => {
+  event.preventDefault();
+  if (askBusy) return;
+  const query = askInput.value.trim();
+  if (!query) return;
+  askInput.value = "";
+  askInput.style.height = "";
+  openAsk();
+  void sendAsk(query);
+});
+askInput.addEventListener("keydown", (event) => {
+  if (event.key !== "Enter" || event.shiftKey || event.isComposing) return;
+  event.preventDefault();
+  askForm.requestSubmit();
+});
+askInput.addEventListener("input", resizeAskInput);
+for (const button of document.querySelectorAll<HTMLButtonElement>(
+  ".ask-suggestions button",
+)) {
+  button.addEventListener("click", () => {
+    if (askBusy) return;
+    askInput.value = button.dataset.question ?? "";
+    askForm.requestSubmit();
+  });
+}
 
 window.addEventListener("keydown", (event) => {
-  if (event.key === "Escape") {
-    if (drawer.classList.contains("open")) closeDrawer();
-    else setFocus(null);
+  if (event.key !== "Escape") return;
+  if (state.focused) {
+    setFocus(null);
+    return;
   }
+  if (askOpen) closeAsk();
 });
 
 window.addEventListener("resize", resize);
 
 resize();
-load();
-checkHealth();
-setInterval(checkHealth, 15000);
-requestAnimationFrame(frame);
+void load();
+void checkHealth();
+setInterval(() => void checkHealth(), 15_000);
+scheduleRender();

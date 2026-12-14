@@ -1,9 +1,6 @@
 import { cleanText } from "./audio.ts";
 import { config } from "./config.ts";
-import { logger } from "./log.ts";
 import type { SearchHit } from "./types.ts";
-
-const log = logger("inference");
 
 export const SUMMARY_PROMPT =
   "Summarize the conversation for a technical knowledge base. Cover the whole " +

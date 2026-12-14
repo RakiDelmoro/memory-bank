@@ -75,6 +75,12 @@ function render(entry: Entry): string {
     audio_bytes: entry.audioBytes,
     status: entry.status,
     created_at: entry.createdAt,
+    title: entry.title,
+    gist: entry.gist,
+    topics: entry.topics,
+    entities: entry.entities,
+    decisions: entry.decisions,
+    questions: entry.questions,
     keys: entry.keys,
   };
   const frontmatter = stringifyYaml(meta, { lineWidth: 0 });
@@ -190,6 +196,13 @@ export function read(path: string): Entry {
     createdAt: String(meta.created_at ?? ""),
     summary,
     transcript,
+    // Entries written before titles existed have no `title` key.
+    title: stringOrNull(meta.title),
+    gist: stringOrNull(meta.gist) ?? "",
+    topics: stringList(meta.topics),
+    entities: stringList(meta.entities),
+    decisions: stringList(meta.decisions),
+    questions: stringList(meta.questions),
     keys: stringList(meta.keys),
   };
 }
@@ -225,6 +238,12 @@ export function entryRow(
     created_at: entry.createdAt,
     path,
     summary: entry.summary,
+    title: entry.title,
+    gist: entry.gist,
+    topics: entry.topics,
+    entities: entry.entities,
+    decisions: entry.decisions,
+    questions: entry.questions,
     keys: entry.keys,
   };
   if (includeText) row.transcript = entry.transcript;

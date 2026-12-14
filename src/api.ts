@@ -7,13 +7,13 @@ import * as knowledgeBase from "./knowledge-base.ts";
 import { logger } from "./log.ts";
 import { neuralMap } from "./neural.ts";
 import { askTree, type Navigator } from "./tree.ts";
-import type { NeuralData } from "./types.ts";
+import type { AskResult, NeuralData } from "./types.ts";
 
 const log = logger("api");
 const ROOT = resolve(import.meta.dir, "..");
 
 /** No model, no answer: the request fails instead of degrading. */
-export class ModelUnavailableError extends Error {
+class ModelUnavailableError extends Error {
   constructor(message: string) {
     super(message);
     this.name = "ModelUnavailableError";
@@ -23,17 +23,6 @@ export class ModelUnavailableError extends Error {
 function stringField(payload: Record<string, unknown>, key: string): string {
   const value = payload[key];
   return typeof value === "string" ? value : "";
-}
-
-export interface AskResult {
-  answer: string;
-  /** Conversation ids the navigator read, best first. */
-  sessions: string[];
-  /** Every node the navigator considered, so a miss is debuggable. */
-  considered: string[];
-  /** Leaves it opened and rejected, with its reason. */
-  rejected: Array<{ id: string; reason: string }>;
-  backtracks: number;
 }
 
 /**
@@ -71,9 +60,11 @@ export class SearchService {
       return {
         answer: "Ask a question about your conversations.",
         sessions: [],
+        routes: [],
         considered: [],
         rejected: [],
         backtracks: 0,
+        exhausted: true,
       };
     }
     if (!this.navigator) {
@@ -88,9 +79,15 @@ export class SearchService {
     return {
       answer: result.answer,
       sessions: result.hits.map((hit) => hit.id),
+      routes: result.hits.map((hit) => ({
+        id: hit.id,
+        path: hit.route.path,
+        reasons: hit.route.reasons,
+      })),
       considered: result.considered,
       rejected: result.rejected,
       backtracks: result.backtracks,
+      exhausted: result.exhausted,
     };
   }
 
@@ -213,6 +210,12 @@ export function startServer(service: SearchService): WebServer {
         if (url.pathname === "/style.css") {
           return (
             staticFile(join(ROOT, "web", "style.css"), "text/css; charset=utf-8") ??
+            new Response("not found", { status: 404 })
+          );
+        }
+        if (url.pathname === "/brain.png") {
+          return (
+            staticFile(join(ROOT, "web", "brain-cc0.png"), "image/png") ??
             new Response("not found", { status: 404 })
           );
         }

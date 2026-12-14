@@ -11,14 +11,19 @@ import { afterEach, describe, expect, test } from "bun:test";
 
 import * as knowledgeBase from "../src/knowledge-base.ts";
 import {
+  buildEntry,
   donePath,
   errorPath,
   parseFilename,
-  processReady,
-  processRecording,
+  skipPath,
+  storePending,
+  transcribePending,
+  transcribeRecording,
   type Transcriber,
 } from "../src/worker.ts";
-import type { Transcript } from "../src/types.ts";
+import { NonEnglishError } from "../src/asr.ts";
+import { ModelsBusyError } from "../src/model-manager.ts";
+import type { AudioChunk, Transcript } from "../src/types.ts";
 
 const roots: string[] = [];
 
@@ -43,13 +48,14 @@ class FakeTranscriber implements Transcriber {
   constructor(
     readonly text = "We discussed the visa paperwork.",
     readonly summary = "Visa paperwork.",
+    readonly gaps: AudioChunk[] = [],
   ) {}
 
   async transcribe(): Promise<Transcript> {
     this.calls += 1;
     return {
       text: this.text,
-      language: "English",
+      language: "en",
       durationS: 12.5,
       chunks: [{ startS: 0, endS: 12.5 }],
       words: this.text
@@ -60,6 +66,7 @@ class FakeTranscriber implements Transcriber {
           endS: index * 0.5 + 0.4,
           text: word,
         })),
+      gaps: this.gaps,
       model: "fake",
       elapsedS: 0.1,
     };
@@ -78,11 +85,38 @@ class FailingSummary extends FakeTranscriber {
   }
 }
 
+class NonEnglish implements Transcriber {
+  calls = 0;
+
+  async transcribe(): Promise<Transcript> {
+    this.calls += 1;
+    throw new NonEnglishError("recording.wav", ["es"]);
+  }
+}
+
+class Busy implements Transcriber {
+  calls = 0;
+
+  async transcribe(): Promise<Transcript> {
+    this.calls += 1;
+    throw new ModelsBusyError("a query is using the language model");
+  }
+}
+
 function recording(root: string, name = "20261128-120000-rep01.wav"): string {
   const path = join(root, name);
   mkdirSync(dirname(path), { recursive: true });
   writeFileSync(path, "not real pcm; the fake transcriber never decodes it");
   return path;
+}
+
+async function runPhases(
+  kb: string,
+  recordings: string,
+  transcriber: FakeTranscriber,
+): Promise<void> {
+  expect(await transcribePending(kb, recordings, transcriber)).toBe(1);
+  expect(await storePending(kb, recordings, transcriber)).toBe(1);
 }
 
 describe("pipeline", () => {
@@ -103,15 +137,11 @@ describe("pipeline", () => {
     const path = recording(recordings);
     writeFileSync(donePath(path), "done\n");
     const fake = new FakeTranscriber();
+    const kb = join(root, "knowledge-base");
 
-    const processed = await processReady(
-      join(root, "knowledge-base"),
-      fake,
-      recordings,
-    );
+    await runPhases(kb, recordings, fake);
 
-    expect(processed).toBe(1);
-    const entry = knowledgeBase.get(join(root, "knowledge-base"), "20261128-120000-rep01");
+    const entry = knowledgeBase.get(kb, "20261128-120000-rep01");
     expect(entry?.device).toBe("rep01");
     expect(entry?.started_at).toBe("2026-11-28T12:00:00");
     expect(entry?.transcript).toBe("We discussed the visa paperwork.");
@@ -120,17 +150,40 @@ describe("pipeline", () => {
     expect(entry?.audio).toBe(path);
   });
 
+  test("stores an entry whose transcript has untranscribed spans as partial", async () => {
+    const root = tempRoot();
+    const recordings = join(root, "recordings");
+    const path = recording(recordings);
+    writeFileSync(donePath(path), "done\n");
+    const fake = new FakeTranscriber(
+      "We discussed the visa paperwork.",
+      "Visa paperwork.",
+      [{ startS: 10, endS: 12.5 }],
+    );
+    const kb = join(root, "knowledge-base");
+
+    await runPhases(kb, recordings, fake);
+
+    // The conversation is kept: only the span the model could not decode is
+    // missing, and the entry says so instead of claiming to be complete.
+    const entry = knowledgeBase.get(kb, "20261128-120000-rep01");
+    expect(entry?.status).toBe("partial");
+    expect(entry?.transcript).toBe("We discussed the visa paperwork.");
+    expect(entry?.summary).toBe("Visa paperwork.");
+  });
+
   test("requires a done marker and skips error markers", async () => {
     const root = tempRoot();
     const recordings = join(root, "recordings");
     const path = recording(recordings);
     const fake = new FakeTranscriber();
-    expect(await processReady(join(root, "kb"), fake, recordings)).toBe(0);
+    const kb = join(root, "kb");
+    expect(await transcribePending(kb, recordings, fake)).toBe(0);
     expect(fake.calls).toBe(0);
 
     writeFileSync(donePath(path), "done\n");
     writeFileSync(errorPath(path), "boom\n");
-    expect(await processReady(join(root, "kb"), fake, recordings)).toBe(0);
+    expect(await transcribePending(kb, recordings, fake)).toBe(0);
     expect(fake.calls).toBe(0);
   });
 
@@ -140,16 +193,72 @@ describe("pipeline", () => {
     const path = recording(recordings);
     writeFileSync(donePath(path), "done\n");
     const fake = new FakeTranscriber();
-    expect(await processReady(join(root, "kb"), fake, recordings)).toBe(1);
-    expect(await processReady(join(root, "kb"), fake, recordings)).toBe(0);
+    const kb = join(root, "kb");
+
+    await runPhases(kb, recordings, fake);
+    expect(await transcribePending(kb, recordings, fake)).toBe(0);
+    expect(await storePending(kb, recordings, fake)).toBe(0);
     expect(fake.calls).toBe(1);
 
-    writeFileSync(errorPath(path), "old failure\n");
-    const stored = await processRecording(path, fake, join(root, "kb"), {
-      force: true,
-    });
-    expect(stored.summary).toBe("Visa paperwork.");
+    const stored = await transcribeRecording(path, fake, { force: true });
+    const row = await buildEntry(stored, fake, kb, { force: true });
+    expect(row.summary).toBe("Visa paperwork.");
+  });
+
+  test("transcribes the backlog before storing any entry", async () => {
+    const root = tempRoot();
+    const recordings = join(root, "recordings");
+    const path = recording(recordings);
+    writeFileSync(donePath(path), "done\n");
+    const fake = new FakeTranscriber();
+    const kb = join(root, "kb");
+
+    expect(await transcribePending(kb, recordings, fake)).toBe(1);
+    expect(fake.calls).toBe(1);
+    expect(fake.summaryCalls).toBe(0);
+    expect(knowledgeBase.get(kb, "20261128-120000-rep01")).toBeNull();
+
+    expect(await storePending(kb, recordings, fake)).toBe(1);
+    expect(fake.summaryCalls).toBe(1);
+    expect(
+      knowledgeBase.get(kb, "20261128-120000-rep01")?.transcript,
+    ).toBe("We discussed the visa paperwork.");
+  });
+
+  test("leaves a preempted recording queued without an error marker", async () => {
+    const root = tempRoot();
+    const recordings = join(root, "recordings");
+    const path = recording(recordings);
+    writeFileSync(donePath(path), "done\n");
+    const busy = new Busy();
+
+    expect(await transcribePending(join(root, "kb"), recordings, busy)).toBe(0);
+    expect(busy.calls).toBe(1);
     expect(() => readFileSync(errorPath(path))).toThrow();
+    expect(() => readFileSync(skipPath(path))).toThrow();
+    expect(knowledgeBase.get(join(root, "kb"), "20261128-120000-rep01")).toBeNull();
+  });
+
+  test("discards a non-English recording and its markers", async () => {
+    const root = tempRoot();
+    const recordings = join(root, "recordings");
+    const path = recording(recordings);
+    writeFileSync(donePath(path), "done\n");
+    const nonEnglish = new NonEnglish();
+    const kb = join(root, "kb");
+
+    expect(await transcribePending(kb, recordings, nonEnglish)).toBe(0);
+    expect(nonEnglish.calls).toBe(1);
+    expect(() => readFileSync(path)).toThrow();
+    expect(() => readFileSync(donePath(path))).toThrow();
+    expect(() => readFileSync(skipPath(path))).toThrow();
+    expect(() => readFileSync(errorPath(path))).toThrow();
+    expect(knowledgeBase.get(kb, "20261128-120000-rep01")).toBeNull();
+
+    // The recording is gone, so a later poll cannot pay for the same detection.
+    const english = new FakeTranscriber();
+    expect(await transcribePending(kb, recordings, english)).toBe(0);
+    expect(english.calls).toBe(0);
   });
 
   test("quarantines the recording when summarization fails", async () => {
@@ -157,10 +266,15 @@ describe("pipeline", () => {
     const recordings = join(root, "recordings");
     const path = recording(recordings);
     writeFileSync(donePath(path), "done\n");
-    await processReady(join(root, "kb"), new FailingSummary(), recordings);
+    const failing = new FailingSummary();
+    const kb = join(root, "kb");
+
+    expect(await transcribePending(kb, recordings, failing)).toBe(1);
+    expect(await storePending(kb, recordings, failing)).toBe(0);
+
     // A conversation is stored complete or not at all: half an entry that
     // looks finished is the state this pipeline must not produce.
-    expect(knowledgeBase.get(join(root, "kb"), "20261128-120000-rep01")).toBeNull();
+    expect(knowledgeBase.get(kb, "20261128-120000-rep01")).toBeNull();
     expect(() => readFileSync(errorPath(path))).not.toThrow();
   });
 
@@ -170,8 +284,10 @@ describe("pipeline", () => {
     const path = recording(recordings);
     writeFileSync(donePath(path), "done\n");
     const short = new FakeTranscriber("Thank you.");
-    await processReady(join(root, "kb"), short, recordings);
-    const entry = knowledgeBase.get(join(root, "kb"), "20261128-120000-rep01");
+    const kb = join(root, "kb");
+
+    await runPhases(kb, recordings, short);
+    const entry = knowledgeBase.get(kb, "20261128-120000-rep01");
     expect(entry?.status).toBe("short");
     expect(entry?.summary).toBe("");
     expect(short.summaryCalls).toBe(0);
@@ -180,8 +296,9 @@ describe("pipeline", () => {
     const other = recording(emptyRecordings, "20261128-120001-rep01.wav");
     writeFileSync(donePath(other), "done\n");
     const empty = new FakeTranscriber("   ");
-    const processed = await processReady(join(root, "kb2"), empty, emptyRecordings);
-    expect(processed).toBe(0);
+    expect(
+      await transcribePending(join(root, "kb2"), emptyRecordings, empty),
+    ).toBe(0);
     expect(() => readFileSync(errorPath(other))).not.toThrow();
   });
 });

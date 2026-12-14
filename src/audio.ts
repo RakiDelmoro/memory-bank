@@ -5,7 +5,16 @@ import type { AudioChunk } from "./types.ts";
 
 export const TARGET_RATE = 16_000;
 const FRAME_SECONDS = 0.03;
-const PAUSE_SECONDS = 0.25;
+/** Shortest piece the planner will produce unless it has to share a remainder. */
+const DEFAULT_MIN_SECONDS = 20;
+/** A silence this long is a sentence or a speaker change: the best place to cut. */
+const PREFER_PAUSE_SECONDS = 0.6;
+/** A silence this long is a gap between words: still a clean place to cut. */
+const ACCEPT_PAUSE_SECONDS = 0.3;
+/** With no silence in the window, cut at the quietest stretch of this length… */
+const QUIETEST_SPAN_SECONDS = 0.1;
+/** …looking no further back from the limit than this. */
+const QUIETEST_WINDOW_SECONDS = 5;
 const MIN_CHUNK_SECONDS = 0.5;
 const MIN_CHUNK_SAMPLES = 4 * TARGET_RATE;
 
@@ -250,39 +259,106 @@ function quietThreshold(rms: Float32Array): number {
   return Math.max(0.003, Math.min(noise * 2.5, loud * 0.5));
 }
 
-function pauseCut(
-  rms: Float32Array,
-  startS: number,
-  limitS: number,
-): number | null {
-  const quiet = new Uint8Array(rms.length);
-  const threshold = quietThreshold(rms);
-  for (let i = 0; i < rms.length; i += 1) {
-    quiet[i] = (rms[i] ?? 0) < threshold ? 1 : 0;
-  }
-  const pauseFrames = Math.max(1, Math.round(PAUSE_SECONDS / FRAME_SECONDS));
-  const lo = Math.max(0, Math.floor(startS / FRAME_SECONDS));
-  let i = Math.min(rms.length - 1, Math.floor(limitS / FRAME_SECONDS));
-  while (i >= lo) {
+function framesOf(seconds: number): number {
+  return Math.max(1, Math.round(seconds / FRAME_SECONDS));
+}
+
+/**
+ * Silence runs that intersect frames [lo, hi]. `first` and `last` are clipped
+ * to the window; `length` is the run's true length in frames, so a silence
+ * that starts inside the window and continues past it still counts as long.
+ */
+function silenceRuns(
+  quiet: Uint8Array,
+  lo: number,
+  hi: number,
+): Array<{ first: number; last: number; length: number }> {
+  const runs: Array<{ first: number; last: number; length: number }> = [];
+  let i = lo;
+  while (i <= hi) {
     if (!quiet[i]) {
-      i -= 1;
+      i += 1;
       continue;
     }
     let j = i;
-    while (j > lo && quiet[j - 1]) j -= 1;
-    if (i - j + 1 >= pauseFrames) {
-      return (j + (i - j + 1) / 2) * FRAME_SECONDS;
-    }
-    i = j - 1;
+    while (j + 1 < quiet.length && quiet[j + 1]) j += 1;
+    runs.push({ first: i, last: Math.min(j, hi), length: j - i + 1 });
+    i = j + 1;
   }
-  return null;
+  return runs;
 }
 
-/** Split audio at pauses, never exceeding maxSeconds. */
+/**
+ * Where to end a piece that starts before frame `lo` and must end by frame
+ * `hi`: the middle of the latest silence long enough to be a clean cut (a
+ * sentence or speaker change first, a gap between words second), or, when the
+ * window holds no silence at all, the quietest tenth of a second before `hi`.
+ * Taking the latest qualifying silence keeps pieces as long as possible.
+ */
+function cutPoint(
+  rms: Float32Array,
+  quiet: Uint8Array,
+  lo: number,
+  hi: number,
+  preferSeconds: number,
+  acceptSeconds: number,
+): number {
+  const runs = silenceRuns(quiet, lo, hi);
+  for (const need of [framesOf(preferSeconds), framesOf(acceptSeconds)]) {
+    for (let k = runs.length - 1; k >= 0; k -= 1) {
+      const run = runs[k]!;
+      if (run.length >= need) {
+        return ((run.first + run.last + 1) / 2) * FRAME_SECONDS;
+      }
+    }
+  }
+  const span = framesOf(QUIETEST_SPAN_SECONDS);
+  const from = Math.max(lo, hi - framesOf(QUIETEST_WINDOW_SECONDS) + 1);
+  let best = hi;
+  let bestLevel = Infinity;
+  // Strict `<` scanning backwards: of equal spots the latest one wins.
+  for (let end = hi; end - span + 1 >= from; end -= 1) {
+    let sum = 0;
+    for (let k = end - span + 1; k <= end; k += 1) sum += rms[k]!;
+    if (sum < bestLevel) {
+      bestLevel = sum;
+      best = end;
+    }
+  }
+  // The middle of that stretch, so quiet audio is left on both sides of the cut.
+  return (best - (span - 1) / 2) * FRAME_SECONDS;
+}
+
+export interface ChunkPlanOptions {
+  /**
+   * Never end a piece sooner than this after it starts, unless what is left
+   * is shorter than two of these and has to be shared. A piece that is too
+   * short gives the model too little context to decode the speech in it.
+   */
+  minSeconds?: number;
+  /** A silence at least this long is the preferred place to cut. */
+  preferPauseSeconds?: number;
+  /** A silence at least this long is still a clean place to cut. */
+  acceptPauseSeconds?: number;
+}
+
+/**
+ * Split audio into pieces no longer than `maxSeconds`, cut in silence.
+ *
+ * Each piece is decoded on its own, so a cut in the middle of a sentence only
+ * makes the next piece start cold; a cut in the middle of a word costs that
+ * word. The planner therefore looks for silence anywhere between `minSeconds`
+ * and `maxSeconds` after the piece's start, and only falls back to the
+ * quietest spot near the limit when there is none.
+ *
+ * The tail is never left as a sliver: a cut must leave nothing or at least
+ * `minSeconds`, and whatever is left within `maxSeconds` becomes one piece.
+ */
 export function planChunks(
   samples: Float32Array,
   sampleRate = TARGET_RATE,
-  maxSeconds = 60,
+  maxSeconds = 35,
+  options: ChunkPlanOptions = {},
 ): AudioChunk[] {
   if (maxSeconds <= MIN_CHUNK_SECONDS) {
     throw new Error(`maxSeconds must exceed ${MIN_CHUNK_SECONDS}`);
@@ -291,9 +367,21 @@ export function planChunks(
   if (totalS <= 0) return [];
   if (totalS <= maxSeconds) return [{ startS: 0, endS: totalS }];
 
+  const minSeconds = Math.max(
+    MIN_CHUNK_SECONDS,
+    Math.min(options.minSeconds ?? DEFAULT_MIN_SECONDS, maxSeconds * 0.6),
+  );
+  const prefer = options.preferPauseSeconds ?? PREFER_PAUSE_SECONDS;
+  const accept = options.acceptPauseSeconds ?? ACCEPT_PAUSE_SECONDS;
+
   const frame = Math.floor(sampleRate * FRAME_SECONDS);
   const rms = frameRms(samples, frame);
-  const searchFrom = Math.max(MIN_CHUNK_SECONDS, maxSeconds * 0.8);
+  const threshold = quietThreshold(rms);
+  const quiet = new Uint8Array(rms.length);
+  for (let i = 0; i < rms.length; i += 1) {
+    quiet[i] = (rms[i] ?? 0) < threshold ? 1 : 0;
+  }
+
   const chunks: AudioChunk[] = [];
   let startS = 0;
   while (startS < totalS) {
@@ -302,9 +390,18 @@ export function planChunks(
       chunks.push({ startS, endS: totalS });
       break;
     }
-    const limitS = startS + maxSeconds;
-    let cut = pauseCut(rms, startS + searchFrom, limitS);
-    if (cut === null || cut <= startS + MIN_CHUNK_SECONDS) cut = limitS;
+    const loS = startS + minSeconds;
+    const hiS = Math.min(startS + maxSeconds, startS + remaining - minSeconds);
+    let cut: number;
+    if (hiS <= loS) {
+      // Less than two minimum pieces left: share what is there equally.
+      cut = startS + remaining / 2;
+    } else {
+      const lo = Math.max(0, Math.floor(loS / FRAME_SECONDS));
+      const hi = Math.min(rms.length - 1, Math.floor(hiS / FRAME_SECONDS));
+      cut = cutPoint(rms, quiet, lo, hi, prefer, accept);
+      cut = Math.min(hiS, Math.max(loS, cut));
+    }
     chunks.push({ startS, endS: cut });
     startS = cut;
   }
@@ -320,6 +417,68 @@ export function sliceSamples(
     Math.floor(chunk.startS * sampleRate),
     Math.floor(chunk.endS * sampleRate),
   );
+}
+
+/**
+ * Halve one span, cutting in a pause near its middle when it has one.
+ *
+ * Used to retry a span the model could not decode in one go. Both halves are
+ * shorter than the span, so retrying always makes progress. The span's own
+ * level decides what counts as silence: a short span can be all speech, and a
+ * threshold taken from the whole recording would find no pause in it.
+ */
+export function splitAtPause(
+  samples: Float32Array,
+  sampleRate: number,
+  span: AudioChunk,
+  options: { preferPauseSeconds?: number; acceptPauseSeconds?: number } = {},
+): [AudioChunk, AudioChunk] {
+  const lengthS = span.endS - span.startS;
+  const midS = span.startS + lengthS / 2;
+  const frame = Math.floor(sampleRate * FRAME_SECONDS);
+  const part = sliceSamples(samples, span, sampleRate);
+  const rms = frameRms(part, frame);
+  if (rms.length < 3) {
+    return [
+      { startS: span.startS, endS: midS },
+      { startS: midS, endS: span.endS },
+    ];
+  }
+  const threshold = quietThreshold(rms);
+  const quiet = new Uint8Array(rms.length);
+  for (let i = 0; i < rms.length; i += 1) {
+    quiet[i] = (rms[i] ?? 0) < threshold ? 1 : 0;
+  }
+  // Only a pause near the middle: the halves must both stay long.
+  const lo = Math.max(1, Math.floor((lengthS * 0.35) / FRAME_SECONDS));
+  const hi = Math.min(rms.length - 2, Math.ceil((lengthS * 0.65) / FRAME_SECONDS));
+  if (hi < lo) {
+    return [
+      { startS: span.startS, endS: midS },
+      { startS: midS, endS: span.endS },
+    ];
+  }
+  const runs = silenceRuns(quiet, lo, hi);
+  const prefer = framesOf(options.preferPauseSeconds ?? PREFER_PAUSE_SECONDS);
+  const accept = framesOf(options.acceptPauseSeconds ?? ACCEPT_PAUSE_SECONDS);
+  let cutS = midS;
+  let bestDistance = Infinity;
+  for (const need of [prefer, accept]) {
+    for (const run of runs) {
+      if (run.length < need) continue;
+      const centreS = ((run.first + run.last + 1) / 2) * FRAME_SECONDS;
+      const distance = Math.abs(centreS - lengthS / 2);
+      if (distance < bestDistance) {
+        bestDistance = distance;
+        cutS = span.startS + centreS;
+      }
+    }
+    if (bestDistance < Infinity) break;
+  }
+  return [
+    { startS: span.startS, endS: cutS },
+    { startS: cutS, endS: span.endS },
+  ];
 }
 
 export function shouldSplitEmpty(samples: Float32Array): boolean {

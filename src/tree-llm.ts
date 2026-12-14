@@ -25,20 +25,28 @@ const log = logger("tree-llm");
  * is what made this prompt work on both a 1.7B and a 4B model.
  */
 export const CHOOSE_PROMPT =
-  "Rank the numbered items by how well their search keys match the question. " +
-  "Return the top 3 as choices, best first, with a short reason each. " +
-  "You must always return exactly 3 choices, never an empty list.";
+  "Rank the numbered items by how well their title, gist, topics, entities, " +
+  "decisions, questions, and search keys match the question. Use the summary " +
+  "only when an item has no index card. Return the top 3 as choices, best " +
+  "first, with a short reason each. You must always return exactly 3 choices, " +
+  "never an empty list.";
 
 export const VERIFY_PROMPT =
-  "You check whether a transcript answers a question. Use answers:true only " +
-  "when the transcript really contains the answer, not merely a related topic. " +
-  "Use answers:false when it does not, and say what it is about instead.";
+  "You check whether a transcript is usable evidence for a question. " +
+  "If the question asks what was discussed, talked about, or whether a topic " +
+  "came up, use answers:true when the transcript substantively discusses that " +
+  "topic, even if it does not phrase a direct answer. For a factual question, " +
+  "use answers:true only when the transcript really contains the answer, not " +
+  "merely a related word. Use answers:false when the transcript is unrelated " +
+  "or only mentions the term in passing; say what it is about instead.";
 
 export const TREE_ANSWER_PROMPT =
   "You answer questions about the user's recorded conversations. Use only " +
   "the numbered excerpts. Cite the excerpts you rely on as [1], [2]. If the " +
-  "excerpts do not answer the question, say so plainly. Do not invent " +
-  "details, names, or numbers. Answer in a few sentences.";
+  "question asks what was discussed, summarize the relevant topics, decisions, " +
+  "and numbers from the excerpts. If the excerpts do not answer the question, " +
+  "say so plainly. Do not invent details, names, or numbers. Answer in a few " +
+  "sentences.";
 
 /** How many candidates one level may return, whatever the beam asks for. */
 const MAX_CHOICES = 8;

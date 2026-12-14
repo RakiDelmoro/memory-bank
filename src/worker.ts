@@ -1,9 +1,10 @@
-import { existsSync, readdirSync, statSync, unlinkSync, writeFileSync } from "node:fs";
+import { existsSync, readFileSync, readdirSync, statSync, unlinkSync, writeFileSync } from "node:fs";
 import { basename, join, relative, resolve } from "node:path";
 
 import { config } from "./config.ts";
-import { AsrUnavailableError } from "./asr.ts";
+import { AsrUnavailableError, NonEnglishError } from "./asr.ts";
 import { InferenceUnavailableError } from "./inference.ts";
+import { ModelsBusyError } from "./model-manager.ts";
 import * as knowledgeBase from "./knowledge-base.ts";
 import * as transcripts from "./transcripts.ts";
 import { logger } from "./log.ts";
@@ -16,6 +17,8 @@ const SAFE_STEM_RE = /[^A-Za-z0-9_-]/g;
 const MIN_TRANSCRIPT_WORDS = 3;
 const DONE_SUFFIX = ".done";
 const ERROR_SUFFIX = ".error";
+/** Deliberately not admitted to the archive; not a retryable failure. */
+const SKIP_SUFFIX = ".skip";
 
 const FILENAME_RE_FIXED =
   /^(\d{8})-(\d{6})-([A-Za-z0-9]{1,32})\.(wav|flac|ogg|opus|mp3|m4a)$/;
@@ -58,6 +61,27 @@ export function donePath(path: string): string {
 export function errorPath(path: string): string {
   return `${path}${ERROR_SUFFIX}`;
 }
+
+export function skipPath(path: string): string {
+  return `${path}${SKIP_SUFFIX}`;
+}
+
+/**
+ * Remove a recording and every worker marker that belongs to it. A non-English
+ * recording is not useful to this archive, so it is deleted rather than kept
+ * with a terminal `.skip` marker.
+ */
+function discardRecording(path: string): void {
+  for (const artifact of [path, donePath(path), skipPath(path)]) {
+    try {
+      unlinkSync(artifact);
+    } catch {
+      // Already absent.
+    }
+  }
+}
+
+const NON_ENGLISH_SKIP = "no speech in the required language";
 
 function localIso(date: Date): string {
   const pad = (value: number) => String(value).padStart(2, "0");
@@ -122,9 +146,10 @@ export async function transcribeRecording(
     transcript,
   };
   const written = transcripts.write(stored);
+  const wordCount = transcript.text.split(/\s+/).filter(Boolean).length;
   log.info(
     `${basename(path)}: ${transcript.durationS.toFixed(1)} s audio, ` +
-      `${transcript.text.length} chars, ${transcript.words.length} words, wrote ${written}`,
+      `${transcript.text.length} chars, ${wordCount} words, wrote ${written}`,
   );
   return stored;
 }
@@ -158,7 +183,9 @@ export async function buildEntry(
   const wordCount = text.split(/\s+/).filter(Boolean).length;
   let summary = "";
   // A stored conversation is either complete or quarantined. Dropping the
-  // summary would leave a half-processed entry that looks finished.
+  // summary would leave a half-processed entry that looks finished. A
+  // transcript with spans the model could not decode is still stored, marked
+  // `partial` below.
   if (summaryEnabled && wordCount >= MIN_TRANSCRIPT_WORDS) {
     summary = (await summarizer.summarize(text)).trim();
   }
@@ -177,14 +204,22 @@ export async function buildEntry(
     status:
       wordCount < MIN_TRANSCRIPT_WORDS
         ? "short"
-        : summary
-          ? "summarized"
-          : "transcribed",
+        : stored.transcript.gaps?.length
+          ? "partial"
+          : summary
+            ? "summarized"
+            : "transcribed",
     createdAt: new Date().toISOString().slice(0, 19),
     summary,
     transcript: text,
-    // The worker has no key extractor: `bun run keys` backfills them, and a
-    // conversation without keys is still reachable through its summary.
+    // The caller writes keys and the title after this entry is stored;
+    // `bun run process --force` recomputes them for one recording.
+    title: null,
+    gist: "",
+    topics: [],
+    entities: [],
+    decisions: [],
+    questions: [],
     keys: [],
   };
 
@@ -192,25 +227,6 @@ export async function buildEntry(
   log.info(`${sessionId}: ${entry.status}, wrote ${written}`);
   const row = knowledgeBase.get(root, sessionId);
   if (!row) throw new Error(`could not read stored entry ${sessionId}`);
-  return row;
-}
-
-/** Both stages, for callers that just want a recording turned into an entry. */
-export async function processRecording(
-  path: string,
-  transcriber: Transcriber & Summarizer,
-  root: string,
-  options: { force?: boolean; summaryEnabled?: boolean } = {},
-): Promise<EntryRow> {
-  const stored = await transcribeRecording(path, transcriber, {
-    force: options.force,
-  });
-  const row = await buildEntry(stored, transcriber, root, options);
-  try {
-    unlinkSync(errorPath(path));
-  } catch {
-    // No stale error marker.
-  }
   return row;
 }
 
@@ -235,47 +251,112 @@ function recordingFiles(root: string): string[] {
   return files.sort();
 }
 
-export async function processReady(
+export async function transcribePending(
   root: string,
-  transcriber: Transcriber & Summarizer,
   recordings: string,
-  options: {
-    requireDone?: boolean;
-    force?: boolean;
-    onStored?: (entry: EntryRow) => Promise<void> | void;
-  } = {},
+  transcriber: Transcriber,
+  options: { requireDone?: boolean } = {},
 ): Promise<number> {
   const requireDone = options.requireDone ?? true;
   let processed = 0;
-  const paths = recordingFiles(recordings);
-
-  for (const path of paths) {
-    if (existsSync(errorPath(path))) {
-      log.debug(`${basename(path)} has an error marker; skipping`);
+  for (const path of recordingFiles(recordings)) {
+    const id = basename(path, ".wav");
+    if (existsSync(errorPath(path))) continue;
+    if (existsSync(skipPath(path))) {
+      let reason = "";
+      try {
+        reason = readFileSync(skipPath(path), "utf8");
+      } catch {
+        // Treat an unreadable marker as terminal; the recording is still skipped.
+      }
+      if (reason.includes(NON_ENGLISH_SKIP)) {
+        discardRecording(path);
+        log.info(`removed non-English recording ${basename(path)}`);
+      }
       continue;
     }
     if (requireDone && !existsSync(donePath(path))) continue;
-    if (knowledgeBase.exists(root, basename(path, ".wav"))) continue;
+    if (knowledgeBase.exists(root, id)) continue;
+    if (transcripts.find(id)) continue;
     try {
-      const entry = await processRecording(path, transcriber, root, {
-        force: options.force,
-      });
-      // Indexing inside the same try means an embed failure quarantines the
-      // recording too. A stored conversation the index cannot see is the
-      // silent half-state this pipeline must not produce.
+      await transcribeRecording(path, transcriber);
+      processed += 1;
+    } catch (error) {
+      if (error instanceof NonEnglishError) {
+        discardRecording(path);
+        log.info(`discarding ${basename(path)}: ${error.message}`);
+        continue;
+      }
+      if (error instanceof ModelsBusyError) {
+        log.debug(
+          `leaving ${basename(path)} queued for the query in flight: ${error.message}`,
+        );
+        return processed;
+      }
+      if (error instanceof AsrUnavailableError) {
+        log.warn(
+          `speech model unavailable; leaving ${basename(path)} queued: ${error.message}`,
+        );
+        return processed;
+      }
+      log.error(`failed to transcribe ${basename(path)}`, error);
+      writeFileSync(
+        errorPath(path),
+        error instanceof Error ? (error.stack ?? error.message) : String(error),
+        "utf8",
+      );
+    }
+  }
+  return processed;
+}
+
+/**
+ * Stage 2: turn stored transcripts into knowledge-base entries. This is the
+ * only phase that needs the language model, so the worker can batch it after
+ * the ASR backlog instead of swapping models for every recording.
+ */
+export async function storePending(
+  root: string,
+  recordings: string,
+  summarizer: Summarizer,
+  options: {
+    onStored?: (entry: EntryRow) => Promise<void> | void;
+  } = {},
+): Promise<number> {
+  let processed = 0;
+  for (const path of recordingFiles(recordings)) {
+    const id = basename(path, ".wav");
+    if (existsSync(errorPath(path))) continue;
+    if (existsSync(skipPath(path))) continue;
+    if (knowledgeBase.exists(root, id)) continue;
+    const transcriptPath = transcripts.find(id);
+    if (!transcriptPath) continue;
+    try {
+      const stored = transcripts.read(transcriptPath);
+      const entry = await buildEntry(stored, summarizer, root);
       await options.onStored?.(entry);
+      try {
+        unlinkSync(errorPath(path));
+      } catch {
+        // No stale error marker.
+      }
+      try {
+        unlinkSync(skipPath(path));
+      } catch {
+        // No stale skip marker.
+      }
       processed += 1;
     } catch (error) {
       if (
         error instanceof InferenceUnavailableError ||
-        error instanceof AsrUnavailableError
+        error instanceof ModelsBusyError
       ) {
         log.warn(
-          `model unavailable; leaving ${basename(path)} queued: ${error.message}`,
+          `language model unavailable; leaving ${basename(path)} queued: ${error.message}`,
         );
         return processed;
       }
-      log.error(`failed to process ${basename(path)}`, error);
+      log.error(`failed to store ${basename(path)}`, error);
       writeFileSync(
         errorPath(path),
         error instanceof Error ? (error.stack ?? error.message) : String(error),
@@ -290,28 +371,28 @@ export async function runWorker(options: {
   root: string;
   recordings: string;
   pollSeconds: number;
-  transcriber: Transcriber & Summarizer;
+  transcriber: Transcriber;
+  summarizer: Summarizer;
   once?: boolean;
-  ready?: () => Promise<boolean>;
   onStored?: (entry: EntryRow) => Promise<void> | void;
+  /** Called after a poll with no pending work, to release idle models. */
+  idle?: () => Promise<void>;
 }): Promise<void> {
   log.info(`watching ${options.recordings}, writing ${options.root}`);
-  let warned = false;
   for (;;) {
-    if (options.ready && !(await options.ready())) {
-      if (!warned) {
-        log.warn("inference unavailable; leaving recordings queued");
-        warned = true;
-      }
-      if (options.once) return;
-      await Bun.sleep(Math.max(0.1, options.pollSeconds) * 1000);
-      continue;
-    }
-    warned = false;
-    await processReady(options.root, options.transcriber, options.recordings, {
-      onStored: options.onStored,
-    });
+    const transcribed = await transcribePending(
+      options.root,
+      options.recordings,
+      options.transcriber,
+    );
+    const stored = await storePending(
+      options.root,
+      options.recordings,
+      options.summarizer,
+      { onStored: options.onStored },
+    );
     if (options.once) return;
+    if (!transcribed && !stored) await options.idle?.();
     await Bun.sleep(Math.max(0.1, options.pollSeconds) * 1000);
   }
 }

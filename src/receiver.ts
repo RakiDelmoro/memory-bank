@@ -422,7 +422,7 @@ export class IngestServer {
   async handleRecord(
     link: WritableLink,
     typ: number,
-    flags: number,
+    _flags: number,
     payload: Uint8Array,
   ): Promise<void> {
     if (this.closed) return;

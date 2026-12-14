@@ -89,16 +89,10 @@ describe("transcript store", () => {
     expect(() => transcripts.read(path)).toThrow(/schema 99/);
   });
 
-  test("exists agrees with find", () => {
+  test("find locates a transcript", () => {
     tempStore();
     expect(transcripts.find("e")).toBeNull();
     transcripts.write(stored("e"));
     expect(transcripts.find("e")).not.toBeNull();
-  });
-
-  test("idFor strips the extension", () => {
-    expect(transcripts.idFor("/tmp/20261208-062510-rep01.wav")).toBe(
-      "20261208-062510-rep01",
-    );
   });
 });

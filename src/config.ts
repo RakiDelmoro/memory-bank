@@ -1,9 +1,30 @@
-import { mkdirSync } from "node:fs";
-import { join, resolve } from "node:path";
+import { existsSync, mkdirSync } from "node:fs";
+import { basename, join, resolve } from "node:path";
+
+const DEFAULT_ASR_BINARY = "/opt/asr-host/repartee-asr-host";
 
 function env(name: string, fallback: string): string {
   const value = process.env[name];
   return value === undefined || value === "" ? fallback : value;
+}
+
+/**
+ * `transcribe-cli` is the one-shot command, not the resident stdin host. It is
+ * easy to inherit from a shell or an old build command, and the worker then
+ * sends host-protocol args that make it exit with “missing audio.wav or
+ * --batch”. Prefer the built resident host whenever that mistake is detected.
+ */
+function residentAsrBinary(configured: string): string {
+  if (
+    /^transcribe-cli(?:\.exe)?$/i.test(basename(configured)) &&
+    existsSync(DEFAULT_ASR_BINARY)
+  ) {
+    console.warn(
+      `[config] REPARTEE_ASR_BINARY points at ${configured}; using ${DEFAULT_ASR_BINARY}`,
+    );
+    return DEFAULT_ASR_BINARY;
+  }
+  return configured;
 }
 
 function numberEnv(name: string, fallback: number): number {
@@ -20,6 +41,14 @@ function boolEnv(name: string, fallback: boolean): boolean {
 const HOME = resolve(env("REPARTEE_HOME", process.cwd()));
 const DATA_DIR = resolve(env("REPARTEE_DATA", join(HOME, "data")));
 
+/**
+ * The worker owns the GPU. It exposes the model lifecycle and an
+ * OpenAI-compatible proxy on `modelPort`, and runs llama-server itself on
+ * `llamaPort`. Clients keep using the usual `:8080/v1` inference URL.
+ */
+const MODEL_PORT = numberEnv("REPARTEE_MODEL_PORT", 8080);
+const LLAMA_PORT = numberEnv("REPARTEE_LLAMA_PORT", 8081);
+
 export const config = {
   home: HOME,
   dataDir: DATA_DIR,
@@ -31,34 +60,56 @@ export const config = {
   ),
   serialDevice: env("REPARTEE_SERIAL", "/dev/ttyACM0"),
 
-  /** OpenAI-compatible llama-server for the language model. */
-  inferenceUrl: env("REPARTEE_INFERENCE_URL", "http://127.0.0.1:8080/v1"),
+  /** OpenAI-compatible worker proxy; the worker owns llama-server. */
+  inferenceUrl: env("REPARTEE_INFERENCE_URL", `http://127.0.0.1:${MODEL_PORT}/v1`),
   inferenceModel: env("REPARTEE_INFERENCE_MODEL", "Qwen3-4B-Instruct-2507"),
-  language: env("REPARTEE_STT_LANGUAGE", "English"),
+  /** Where the worker exposes model control, health, and /v1. */
+  modelHost: env("REPARTEE_MODEL_HOST", "127.0.0.1"),
+  modelPort: MODEL_PORT,
+  /** Where the worker runs its own llama-server. */
+  llamaPort: LLAMA_PORT,
+  /** Seconds to keep the current model resident after the last use. */
+  modelIdleSeconds: numberEnv("REPARTEE_MODEL_IDLE_SECONDS", 120),
   /** transcribe.cpp build tree; the resident host binary is built from it. */
-  asrBinary: env("REPARTEE_ASR_BINARY", "/opt/asr-host/repartee-asr-host"),
+  asrBinary: residentAsrBinary(
+    env("REPARTEE_ASR_BINARY", DEFAULT_ASR_BINARY),
+  ),
   asrModel: resolve(
     env(
       "REPARTEE_ASR_GGUF",
-      join(HOME, "models", "cohere-transcribe-2.0", "cohere-transcribe-2.0-Q8_0.gguf"),
+      join(HOME, "models", "Qwen3-ASR-1.7B", "Qwen3-ASR-1.7B-Q8_0.gguf"),
     ),
   ),
-  /** Cohere Transcribe is validated on ~35 s clips; longer input loops. */
-  asrChunkSeconds: numberEnv("REPARTEE_ASR_CHUNK_SECONDS", 35),
+  /**
+   * Longest piece sent to the speech model, in seconds. 0, the default, uses
+   * the project's 35 s chunk length. Qwen3-ASR has no model-stated clip limit
+   * (it accepts up to ~87 minutes); the chunks exist to cut in silence, keep
+   * language detection fine-grained, and bound a looping decode to one piece.
+   */
+  asrChunkSeconds: numberEnv("REPARTEE_ASR_CHUNK_SECONDS", 0),
   asrTimeoutMs: numberEnv("REPARTEE_ASR_TIMEOUT_MS", 3_600_000),
   /** CPU threads for the ASR host; 0 lets the library pick. */
   asrThreads: numberEnv("REPARTEE_ASR_THREADS", 0),
   /**
-   * cuda only. CUDA measured ~10x faster on encode+decode (0.8 s vs 17.6 s on a
-   * 60 s excerpt), and a CPU fallback would silently make a long recording take
-   * minutes instead of seconds. Set REPARTEE_ASR_BACKEND=cpu to override
-   * deliberately; there is no automatic fallback.
+   * cuda only. CUDA measured ~10x faster on encode+decode than CPU, and a CPU
+   * fallback would silently make a long recording take minutes instead of
+   * seconds. Set REPARTEE_ASR_BACKEND=cpu to override deliberately; there is
+   * no automatic fallback.
    */
   asrBackend: env("REPARTEE_ASR_BACKEND", "cuda"),
-  /** ISO code, or "auto" to let the model detect the language. */
-  asrLanguage: env("REPARTEE_ASR_LANGUAGE", "en"),
-  /** "verbatim" keeps fillers and repetitions; "clean" removes them. */
-  asrStyle: env("REPARTEE_ASR_STYLE", "verbatim"),
+  /**
+   * "auto" lets Qwen3-ASR detect the language of every chunk. An ISO code
+   * forces that language instead, which also disables detection: the host then
+   * has nothing to filter on and the English gate cannot run.
+   */
+  asrLanguage: env("REPARTEE_ASR_LANGUAGE", "auto"),
+  /**
+   * BCP-47 code a chunk must be detected as to be transcribed. Only chunks the
+   * model tags with this code enter the archive; the rest are recorded as
+   * ignored spans. A recording with no accepted speech is skipped. Empty
+   * disables the gate.
+   */
+  asrRequireLanguage: env("REPARTEE_ASR_REQUIRE_LANGUAGE", "en"),
   /**
    * Seconds to drop from the end of a recording before transcribing it.
    *
@@ -80,7 +131,12 @@ export const config = {
   /** Written answers for /api/ask; the language model is always required. */
   answerMaxTokens: numberEnv("REPARTEE_ANSWER_MAX_TOKENS", 512),
   answerContextChars: numberEnv("REPARTEE_ANSWER_CONTEXT_CHARS", 6_000),
-  answerTimeoutMs: numberEnv("REPARTEE_ANSWER_TIMEOUT_MS", 60_000),
+  /**
+   * A query can arrive while the LLM is unloaded; a cold read measured at
+   * ~123 s, so the old 60 s deadline guaranteed a timeout. Keep the query
+   * deadline above the model-load window.
+   */
+  answerTimeoutMs: numberEnv("REPARTEE_ANSWER_TIMEOUT_MS", 180_000),
 
 
   workerPollSeconds: numberEnv("REPARTEE_WORKER_POLL", 2),

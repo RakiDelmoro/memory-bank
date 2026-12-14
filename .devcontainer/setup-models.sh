@@ -33,11 +33,11 @@ fetch \
   "$ROOT/models/Qwen3-4B-Instruct-2507-GGUF/Qwen3-4B-Instruct-2507-Q4_K_M.gguf" \
   2497281120
 
-# Cohere Transcribe 2 Q8_0. The upstream CohereLabs repo is gated; this
-# handy-computer conversion is Apache-2.0 and ungated.
+# Qwen3-ASR 1.7B Q8_0. The speech model; it auto-detects the spoken language
+# and reports it, which the worker uses to keep English speech only.
 fetch \
-  "https://huggingface.co/handy-computer/cohere-transcribe-2.0-gguf/resolve/main/cohere-transcribe-2.0-Q8_0.gguf" \
-  "$ROOT/models/cohere-transcribe-2.0/cohere-transcribe-2.0-Q8_0.gguf" \
-  2352361856
+  "https://huggingface.co/handy-computer/Qwen3-ASR-1.7B-gguf/resolve/main/Qwen3-ASR-1.7B-Q8_0.gguf" \
+  "$ROOT/models/Qwen3-ASR-1.7B/Qwen3-ASR-1.7B-Q8_0.gguf" \
+  2185030624
 
 echo "model assets ready in $ROOT/models"

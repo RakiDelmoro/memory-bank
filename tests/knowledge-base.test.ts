@@ -33,6 +33,12 @@ function entry(overrides: Partial<Entry> = {}): Entry {
     createdAt: "2026-11-28T12:00:13",
     summary: "Visa paperwork.",
     transcript: "We discussed the visa paperwork.",
+    title: null,
+    gist: "",
+    topics: [],
+    entities: [],
+    decisions: [],
+    questions: [],
     keys: [],
     ...overrides,
   };
@@ -41,13 +47,61 @@ function entry(overrides: Partial<Entry> = {}): Entry {
 describe("knowledge base", () => {
   test("write and read round trip", () => {
     const root = tempRoot();
-    const path = knowledgeBase.write(root, entry());
+    const path = knowledgeBase.write(
+      root,
+      entry({
+        title: "Visa paperwork",
+        gist: "The speakers discuss the visa paperwork.",
+        topics: ["visa", "paperwork"],
+        entities: ["passport"],
+        decisions: ["Submit the form."],
+        questions: ["Is the photo required?"],
+      }),
+    );
     const read = knowledgeBase.read(path);
     expect(path).toBe(join(root, "2026-11-28", "20261128-120000-rep01.md"));
     expect(read.id).toBe("20261128-120000-rep01");
     expect(read.summary).toBe("Visa paperwork.");
     expect(read.transcript).toBe("We discussed the visa paperwork.");
     expect(read.audio).toBe("data/recordings/20261128-120000-rep01.wav");
+    expect(read.title).toBe("Visa paperwork");
+    expect(read.gist).toBe("The speakers discuss the visa paperwork.");
+    expect(read.topics).toEqual(["visa", "paperwork"]);
+    expect(read.entities).toEqual(["passport"]);
+    expect(read.decisions).toEqual(["Submit the form."]);
+    expect(read.questions).toEqual(["Is the photo required?"]);
+  });
+
+  test("reads an entry written before titles existed as untitled", () => {
+    const root = tempRoot();
+    const path = join(root, "2026-11-28", "20261128-120000-rep01.md");
+    knowledgeBase.writeRaw(
+      path,
+      [
+        "---",
+        "id: 20261128-120000-rep01",
+        "device: rep01",
+        "status: summarized",
+        "keys: []",
+        "---",
+        "",
+        "# Summary",
+        "",
+        "Visa paperwork.",
+        "",
+        "# Transcript",
+        "",
+        "We discussed the visa paperwork.",
+        "",
+      ].join("\n"),
+    );
+    const read = knowledgeBase.read(path);
+    expect(read.title).toBeNull();
+    expect(read.gist).toBe("");
+    expect(read.topics).toEqual([]);
+    expect(read.entities).toEqual([]);
+    expect(read.decisions).toEqual([]);
+    expect(read.questions).toEqual([]);
   });
 
   test("keeps an existing file unless forced", () => {

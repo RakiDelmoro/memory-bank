@@ -12,11 +12,30 @@ export interface WordTiming {
 
 export interface Transcript {
   text: string;
+  /**
+   * BCP-47 code of the speech in this transcript. Older transcripts stored a
+   * display label ("English"); new ones store the code the model detected.
+   */
   language: string;
   durationS: number;
   chunks: AudioChunk[];
-  /** Absolute word timings, offset by the chunk each word came from. */
+  /**
+   * Absolute word timings. Empty for models without timestamps (Qwen3-ASR);
+   * older Cohere transcripts carry them.
+   */
   words: WordTiming[];
+  /**
+   * Spans the model could not transcribe even at the smallest retry size, so
+   * `text` and `words` are missing them. Absent in transcripts stored before
+   * the retry existed; those are complete.
+   */
+  gaps?: AudioChunk[];
+  /**
+   * Spans that were decoded but not in the required language. Their text is
+   * deliberately absent from the archive. Absent in transcripts stored before
+   * the English gate existed.
+   */
+  ignored?: AudioChunk[];
   model: string;
   elapsedS: number;
 }
@@ -35,6 +54,18 @@ export interface Entry {
   createdAt: string;
   summary: string;
   transcript: string;
+  /** A few words naming the conversation, for the graph. Null until written. */
+  title: string | null;
+  /** One sentence that answers "what is this conversation?" */
+  gist: string;
+  /** Human-readable topics selected from the whole recording. */
+  topics: string[];
+  /** Concrete parts, materials, places, products, numbers, or names. */
+  entities: string[];
+  /** Decisions made in the conversation. */
+  decisions: string[];
+  /** Unresolved questions from the conversation. */
+  questions: string[];
   /**
    * Search keys extracted from the transcript. They are the tree's lexical
    * anchors: a summary can drop a name, a key list should not.
@@ -56,6 +87,12 @@ export interface EntryRow {
   created_at: string;
   path: string;
   summary: string;
+  title: string | null;
+  gist: string;
+  topics: string[];
+  entities: string[];
+  decisions: string[];
+  questions: string[];
   transcript?: string;
   keys: string[];
 }
@@ -77,16 +114,42 @@ export interface SearchHit {
   matched_by: string;
 }
 
+/** What `/api/ask` answers with. */
+export interface AskResult {
+  answer: string;
+  /** Conversation ids the navigator read, best first. */
+  sessions: string[];
+  /** How the navigator reached each read conversation: the tree path, and its reason at every step. */
+  routes: Array<{ id: string; path: string[]; reasons: string[] }>;
+  /** Every node the navigator considered, so a miss is debuggable. */
+  considered: string[];
+  /** Leaves it opened and rejected, with its reason. */
+  rejected: Array<{ id: string; reason: string }>;
+  backtracks: number;
+  /** True when no conversation answered the question. */
+  exhausted: boolean;
+}
+
+/** A conversation, or a search key and the conversations that mention it. */
+export type NeuralNodeKind = "conversation" | "key";
+
 export interface NeuralNode {
+  /** `c:<session id>` for a conversation, `k:<normalised key>` for a key. */
   id: string;
+  kind: NeuralNodeKind;
   label: string;
+  /**
+   * The conversations this node belongs to: a conversation's own id, or the
+   * ids of every conversation that mentions a key. Plain session ids, no
+   * `c:` prefix.
+   */
+  refs: string[];
+  /** Name of the conversation's topic cluster; null when it is in none. */
+  cluster: string | null;
+  /** Conversations only: when the recording started, for the tooltip. */
   started_at: string | null;
-  /** When the recording stopped; the node is named after this. */
-  ended_at: string | null;
+  /** Conversations only: recording length in seconds. */
   duration_s: number | null;
-  segments: number;
-  summary: string;
-  cluster: number;
   /** Normalised 0..1 position, assigned once on the server. */
   x: number;
   y: number;
@@ -95,19 +158,15 @@ export interface NeuralNode {
 export interface NeuralLink {
   source: string;
   target: string;
-  weight: number;
-  kind: string;
 }
 
 export interface TopicCluster {
-  id: number;
-  count: number;
   label: string;
+  count: number;
 }
 
 export interface NeuralData {
   nodes: NeuralNode[];
   links: NeuralLink[];
   clusters: TopicCluster[];
-  days: string[];
 }

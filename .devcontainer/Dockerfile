@@ -38,18 +38,25 @@ RUN set -eux; \
 ENV REPARTEE_LLAMA_SERVER=/usr/local/bin/llama-server
 
 # transcribe.cpp provides the ASR engine. It publishes no prebuilt binaries, so
-# it is compiled here. CPU only: the GPU belongs to the language models, so a
-# recording being transcribed never competes with an in-flight query. That also
-# removes the CUDA toolchain this image used to carry for it.
-# fcdf11c adds Cohere Transcribe 2 (cohere_v2) with word timestamps; the earlier
-# 009bcf1 pin only knew cohere-transcribe-03-2026.
+# it is compiled here.
+# fcdf11c includes the qwen3_asr family (Qwen3-ASR 0.6B/1.7B) and cohere_v2.
+# Repartee runs qwen3_asr; the pin is the first revision carrying it.
 ARG TRANSCRIBE_CPP_REF=fcdf11ce393741db1bf7a84c9d3b6d74c6684866
 
+# nvcc, for the ASR build below. The llama.cpp layer ships CUDA *runtime* only,
+# which is enough to run a prebuilt binary but not to compile one.
+ARG CUDA_TAG=12.8
 RUN set -eux; \
+    curl -fsSL -o /tmp/cuda-keyring.deb \
+        "https://developer.download.nvidia.com/compute/cuda/repos/ubuntu2404/x86_64/cuda-keyring_1.1-1_all.deb"; \
+    dpkg -i /tmp/cuda-keyring.deb; \
+    rm -f /tmp/cuda-keyring.deb; \
     apt-get update; \
     DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
-        build-essential cmake; \
-    rm -rf /var/lib/apt/lists/*
+        build-essential cmake "cuda-nvcc-${CUDA_TAG//./-}" "cuda-cudart-dev-${CUDA_TAG//./-}"; \
+    rm -rf /var/lib/apt/lists/*; \
+    ln -sfn "/usr/local/cuda-${CUDA_TAG}" /opt/cuda; \
+    /opt/cuda/bin/nvcc --version
 
 # Raise BUILD_JOBS if the Docker VM has plenty of RAM.
 ARG BUILD_JOBS=4
@@ -57,21 +64,29 @@ ARG BUILD_JOBS=4
 # libtranscribe is built once as a static library; native/asr-host/build.sh
 # links the resident host against it. The host loads the model once and serves
 # jobs over stdin, so a recording does not pay an 11 s model load each time.
+#
+# CUDA is on because REPARTEE_ASR_BACKEND defaults to cuda: the CPU path measured
+# ~10x slower on encode+decode (17.6 s vs 0.8 s on a 60 s excerpt), which turns a
+# one-minute transcription into twenty. A host built without CUDA fails with
+# TRANSCRIBE_ERR_BACKEND when asked for it, so the image has to carry the CUDA
+# tree. nvcc comes from the CUDA toolkit the llama.cpp layer already installs.
+ARG TRANSCRIBE_CUDA=ON
+
 RUN set -eux; \
     git clone https://github.com/handy-computer/transcribe.cpp /opt/transcribe.cpp; \
     cd /opt/transcribe.cpp; \
     git checkout "${TRANSCRIBE_CPP_REF}"; \
-    cmake -S . -B build-cpu \
+    cmake -S . -B build \
       -DCMAKE_BUILD_TYPE=Release \
-      -DTRANSCRIBE_CUDA=OFF \
+      -DTRANSCRIBE_CUDA="${TRANSCRIBE_CUDA}" \
       -DTRANSCRIBE_BUILD_TESTS=OFF \
       -DTRANSCRIBE_BUILD_EXAMPLES=OFF \
       -DTRANSCRIBE_BUILD_TOOLS=OFF; \
-    cmake --build build-cpu -j"${BUILD_JOBS}"
+    cmake --build build -j"${BUILD_JOBS}"
 
 COPY native/asr-host /opt/asr-host-src
 RUN set -eux; \
-    bash /opt/asr-host-src/build.sh /opt/transcribe.cpp/build-cpu /opt/asr-host/repartee-asr-host
+    bash /opt/asr-host-src/build.sh /opt/transcribe.cpp/build /opt/asr-host/repartee-asr-host
 
 ENV REPARTEE_ASR_BINARY=/opt/asr-host/repartee-asr-host
 

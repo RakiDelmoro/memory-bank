@@ -1,23 +1,29 @@
 // repartee-asr-host — resident speech-to-text process.
 //
-// transcribe-cli loads the 2.4 GB Cohere Transcribe GGUF, transcribes, and
-// exits, so every recording pays the load again (11-18 s measured). This host
-// loads the model once and then serves jobs from stdin, so the load is paid
-// once per process instead of once per recording.
+// transcribe-cli loads the model, transcribes, and exits, so every recording
+// pays the load again. This host loads the model once and then serves jobs
+// from stdin, so the load is paid once per process instead of once per
+// recording.
 //
-// CPU only, on purpose: the GPU belongs to the language models, and a resident
-// 2.3 GB of ASR weights on the GPU would compete with in-flight queries.
+// The model is chosen by the caller. Qwen3-ASR auto-detects the language of
+// each utterance and reports it, so the worker can keep English speech and
+// drop the rest. An explicit language hint disables detection.
 //
 // Protocol
-//   argv:    --model <gguf> [--language <iso>] [--threads <n>]
+//   argv:    --model <gguf> [--language <iso>|auto] [--threads <n>]
+//            [--backend cpu|cuda|auto]
 //   stdout:  one JSON object per line, flushed after every line
 //              {"event":"ready","load_ms":<f>}
-//              {"file":"<path>","text":"<str>","error":<str|null>}
+//              {"file":"<path>","text":"<str>","error":<str|null>,
+//               "language":"<iso>"}
 //              {"event":"done","encode_ms":<f>,"decode_ms":<f>,"mel_ms":<f>}
 //              {"event":"error","error":"<str>"}      (job-level fault)
 //   stdin:   one job per line: <list-file>
 //            list file: one "<path> <n_samples>" per line, path to a raw
 //            float32 little-endian mono 16 kHz PCM file.
+//
+// `language` is empty when the model reports no detected language: a hint was
+// given, or the family has no language identification head.
 //
 // A job-level fault (out of memory, backend error) is reported and the host
 // keeps serving: the model is still loaded and the next job may succeed.
@@ -107,7 +113,6 @@ static void emit_error(const char * message) {
 
 static int run_job(struct transcribe_session * session,
                    const char *              language,
-                   const char *              style,
                    const char *              list_path) {
     FILE * list = fopen(list_path, "r");
     if (!list) {
@@ -150,15 +155,15 @@ static int run_job(struct transcribe_session * session,
 
     struct transcribe_run_params rp;
     transcribe_run_params_init(&rp);
-    rp.language = language;
-    // Word timestamps are what make a chunk's start_s/end_s real data instead
-    // of an interpolation over character offsets.
-    rp.timestamps = TRANSCRIBE_TIMESTAMPS_WORD;
-    if (style && strcmp(style, "clean") == 0) {
-        rp.transcript_style = TRANSCRIBE_TRANSCRIPT_STYLE_CLEAN;
-    } else if (style && strcmp(style, "verbatim") == 0) {
-        rp.transcript_style = TRANSCRIBE_TRANSCRIPT_STYLE_VERBATIM;
-    }
+    // "auto" is this host's word for "no hint": the model detects the language
+    // itself and reports it per utterance. Passing "auto" to the library is
+    // also accepted, but NULL is the family-neutral spelling.
+    rp.language = (language && strcmp(language, "auto") != 0 && language[0] != '\0')
+        ? language
+        : NULL;
+    // Qwen3-ASR emits transcript text only; word timings belong to the sibling
+    // forced-aligner. Asking for them here would be an unsupported request.
+    rp.timestamps = TRANSCRIBE_TIMESTAMPS_NONE;
 
     const transcribe_status st =
         transcribe_run_batch(session, (const float * const *) pcm, counts, n, &rp);
@@ -182,25 +187,12 @@ static int run_job(struct transcribe_session * session,
             } else {
                 fputs("null", stdout);
             }
-            // Word timings, when the model produced them. A model that does
-            // not support them reports zero words and the field is empty, so
-            // the worker must treat it as optional.
-            fputs(",\"words\":[", stdout);
-            const int n_words = transcribe_batch_n_words(session, i);
-            for (int j = 0; j < n_words; ++j) {
-                struct transcribe_word w;
-                transcribe_word_init(&w);
-                if (transcribe_batch_get_word(session, i, j, &w) != TRANSCRIBE_OK) {
-                    continue;
-                }
-                if (j > 0) {
-                    putchar(',');
-                }
-                printf("{\"t0\":%lld,\"t1\":%lld,\"text\":", (long long) w.t0_ms, (long long) w.t1_ms);
-                print_json_string(w.text ? w.text : "");
-                putchar('}');
-            }
-            fputs("]}\n", stdout);
+            // Empty when a language hint was supplied or the model reports no
+            // detection. The caller decides whether an empty value is English.
+            const char * detected = transcribe_batch_detected_language(session, i);
+            fputs(",\"language\":", stdout);
+            print_json_string(detected ? detected : "");
+            fputs("}\n", stdout);
         }
         struct transcribe_timings t;
         transcribe_timings_init(&t);
@@ -222,11 +214,11 @@ static int run_job(struct transcribe_session * session,
 
 int main(int argc, char ** argv) {
     const char * model_path = NULL;
-    const char * language   = "en";
-    const char * style      = NULL;
+    const char * language   = "auto";
     int          threads    = 0;
-    // CPU by default: the GPU belongs to the language models, so a recording
-    // being transcribed never competes with an in-flight query.
+    // CPU unless the caller asks for CUDA. The application passes its
+    // configured backend explicitly; this default keeps a bare invocation
+    // usable without a GPU.
     transcribe_backend_request backend = TRANSCRIBE_BACKEND_CPU;
 
     for (int i = 1; i < argc; ++i) {
@@ -234,8 +226,6 @@ int main(int argc, char ** argv) {
             model_path = argv[++i];
         } else if (strcmp(argv[i], "--language") == 0 && i + 1 < argc) {
             language = argv[++i];
-        } else if (strcmp(argv[i], "--style") == 0 && i + 1 < argc) {
-            style = argv[++i];
         } else if (strcmp(argv[i], "--threads") == 0 && i + 1 < argc) {
             threads = atoi(argv[++i]);
         } else if (strcmp(argv[i], "--backend") == 0 && i + 1 < argc) {
@@ -251,7 +241,7 @@ int main(int argc, char ** argv) {
                 return 2;
             }
         } else {
-            fprintf(stderr, "usage: %s --model <gguf> [--language <iso>] [--style verbatim|clean] [--threads <n>] [--backend cpu|cuda|auto]\n", argv[0]);
+            fprintf(stderr, "usage: %s --model <gguf> [--language <iso>|auto] [--threads <n>] [--backend cpu|cuda|auto]\n", argv[0]);
             return 2;
         }
     }
@@ -306,7 +296,7 @@ int main(int argc, char ** argv) {
         if (len == 0) {
             continue;
         }
-        run_job(session, language, style, job);
+        run_job(session, language, job);
     }
 
     transcribe_session_free(session);
