@@ -12,20 +12,30 @@ import { config } from "./config.ts";
 import { isPreemption } from "./inference.ts";
 import * as knowledgeBase from "./knowledge-base.ts";
 import { logger } from "./log.ts";
-import type { MetadataExtractor } from "./metadata.ts";
+import type { ExtractProgress, MetadataExtractor } from "./metadata.ts";
 import type { Entry } from "./types.ts";
 
 const log = logger("reindex");
 
+export interface ReindexProgress {
+  id: string;
+  index: number;
+  total: number;
+  stage?: ExtractProgress["stage"];
+  chunk?: number;
+  chunks?: number;
+}
+
 export interface ReindexOptions {
   root: string;
   extractor: MetadataExtractor;
+  start?: number;
   limit?: number;
   dryRun?: boolean;
   backup?: boolean;
   backupDir?: string;
   summaryEnabled?: boolean;
-  onProgress?: (id: string, index: number, total: number) => void;
+  onProgress?: (progress: ReindexProgress) => void;
 }
 
 export interface ReindexResult {
@@ -73,10 +83,12 @@ export async function reindexNotes(
   options: ReindexOptions,
 ): Promise<ReindexResult> {
   const entries = knowledgeBase.walk(options.root);
+  const startIndex = Math.max(0, (options.start ?? 1) - 1);
+  const remaining = entries.slice(startIndex);
   const selected =
     options.limit && options.limit > 0
-      ? entries.slice(0, options.limit)
-      : entries;
+      ? remaining.slice(0, options.limit)
+      : remaining;
   const result: ReindexResult = {
     total: selected.length,
     processed: 0,
@@ -101,10 +113,22 @@ export async function reindexNotes(
   }
 
   for (const [index, { entry }] of selected.entries()) {
-    options.onProgress?.(entry.id, index + 1, selected.length);
+    const progressBase = {
+      id: entry.id,
+      index: index + 1,
+      total: selected.length,
+    };
+    options.onProgress?.(progressBase);
     try {
       const metadata = await options.extractor.extract(entry.transcript, {
         summaryEnabled: options.summaryEnabled,
+        onProgress: (progress) =>
+          options.onProgress?.({
+            ...progressBase,
+            stage: progress.stage,
+            chunk: progress.index,
+            chunks: progress.total,
+          }),
       });
       const updated: Entry = {
         ...entry,

@@ -44,16 +44,26 @@ export interface NoteMetadata {
   keys: string[];
 }
 
+export interface ExtractProgress {
+  stage: "chunk" | "reduce" | "repair";
+  index?: number;
+  total?: number;
+}
+
+export interface ExtractRunOptions {
+  summaryEnabled?: boolean;
+  onProgress?: (progress: ExtractProgress) => void;
+}
+
 export interface MetadataExtractor {
   extract(
     transcript: string,
-    options?: { summaryEnabled?: boolean },
+    options?: ExtractRunOptions,
   ): Promise<NoteMetadata>;
 }
 
-export interface ExtractOptions {
+export interface ExtractOptions extends ExtractRunOptions {
   existingTitles?: string[];
-  summaryEnabled?: boolean;
 }
 
 const MAP_PROMPT =
@@ -604,6 +614,7 @@ async function reduceNote(
     questions: string[];
     existingTitles: string[];
   },
+  onProgress?: (progress: ExtractProgress) => void,
 ): Promise<{ summary: string; gist: string; titles: string[]; topics: string[] }> {
   const factValues = dedupeValues(evidence.facts.map((item) => item.value)).slice(0, 50);
   const sections = [
@@ -636,6 +647,7 @@ async function reduceNote(
   const violations = ungroundedNumbers(combined, transcript);
   if (violations.length) {
     log.warn(`summary contains ungrounded numbers (${violations.join(", ")}); repairing`);
+    onProgress?.({ stage: "repair" });
     try {
       reply = await client.askJson<ReduceReply>(
         [
@@ -752,6 +764,11 @@ export async function extractNoteMetadata(
   const items: ValidatedItem[] = [];
   const chunkSummaries: string[] = [];
   for (const chunk of chunks) {
+    options.onProgress?.({
+      stage: "chunk",
+      index: chunk.index + 1,
+      total: chunks.length,
+    });
     const mapped = await mapChunk(client, chunk.text, chunk.index, chunks.length);
     items.push(...mapped.items);
     chunkSummaries.push(...mapped.summaries);
@@ -780,7 +797,8 @@ export async function extractNoteMetadata(
     questions,
     existingTitles,
   };
-  const reduced = await reduceNote(client, text, evidence);
+  options.onProgress?.({ stage: "reduce" });
+  const reduced = await reduceNote(client, text, evidence, options.onProgress);
   return normalizeExtractedMetadata(reduced, evidence, text, summaryEnabled);
 }
 
@@ -792,7 +810,7 @@ export function createMetadataExtractor(
   return {
     async extract(
       transcript: string,
-      options: { summaryEnabled?: boolean } = {},
+      options: ExtractRunOptions = {},
     ): Promise<NoteMetadata> {
       const existingTitles = knowledgeBase
         .walk(root)
@@ -801,6 +819,7 @@ export function createMetadataExtractor(
       return extractNoteMetadata(transcript, client, {
         existingTitles,
         summaryEnabled: options.summaryEnabled,
+        onProgress: options.onProgress,
       });
     },
   };

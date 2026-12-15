@@ -109,6 +109,7 @@ async function worker(args: string[]): Promise<void> {
 async function reindex(args: string[]): Promise<void> {
   const parsed = valuesOf(args, {
     "knowledge-base": { type: "string" },
+    start: { type: "string" },
     limit: { type: "string" },
     "dry-run": { type: "boolean" },
     "no-backup": { type: "boolean" },
@@ -124,14 +125,28 @@ async function reindex(args: string[]): Promise<void> {
   const limit = parsed.values.limit
     ? numberValue(parsed.values.limit, 0)
     : undefined;
+  const start = parsed.values.start
+    ? numberValue(parsed.values.start, 1)
+    : undefined;
   const result = await reindexNotes({
     root,
     extractor: createMetadataExtractor(root, inference),
+    start,
     limit,
     dryRun: flag(parsed.values["dry-run"]),
     backup: !flag(parsed.values["no-backup"]),
-    onProgress: (id, index, total) =>
-      console.error(`[reindex ${index}/${total}] ${id}`),
+    onProgress: (progress) => {
+      const base = `[reindex ${progress.index}/${progress.total}] ${progress.id}`;
+      if (progress.stage === "chunk") {
+        console.error(`${base} · chunk ${progress.chunk}/${progress.chunks}`);
+      } else if (progress.stage === "reduce") {
+        console.error(`${base} · writing metadata`);
+      } else if (progress.stage === "repair") {
+        console.error(`${base} · repairing ungrounded numbers`);
+      } else {
+        console.error(base);
+      }
+    },
   });
   if (flag(parsed.values.json)) {
     print(result);
@@ -222,6 +237,7 @@ async function main(): Promise<void> {
         "                   --json       print the transcript JSON with --asr-only",
         "  tree <query>     query the knowledge-base tree",
         "  reindex          rebuild note metadata from stored transcripts",
+        "                   --start N --limit N --dry-run --no-backup --json",
         "  show [id]        list recent conversations, or print one",
       ].join("\n"),
     );
