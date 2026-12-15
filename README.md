@@ -105,6 +105,7 @@ A normal start includes:
 | Command | Purpose |
 |---|---|
 | `bun run dev` | Start worker, receiver, and web UI |
+| `bun run dev:no-capture` | Start worker and web UI without the receiver |
 | `bun run process <wav>` | Transcribe and index one recording |
 | `bun run process <wav> --asr-only` | Transcribe only |
 | `bun run check` | Typecheck and run the test suite |

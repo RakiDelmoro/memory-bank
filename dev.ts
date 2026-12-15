@@ -15,13 +15,22 @@ const children = new Set<Child>();
 let stopping = false;
 let stopSerialWatch: (() => void) | null = null;
 
-function watchSerial(): boolean {
+function startReceiverWhenReady(receiver: ServiceSpec): void {
   if (ensureSerialNode()) {
-    stopSerialWatch?.();
-    stopSerialWatch = null;
-    return true;
+    start(receiver);
+    return;
   }
-  return false;
+  console.log(
+    `[dev] waiting for ${config.serialDevice}; attach the board with usbipd ` +
+      "(or run `bun run dev:no-capture` to start without the receiver)",
+  );
+  const timer = setInterval(() => {
+    if (!ensureSerialNode()) return;
+    clearInterval(timer);
+    stopSerialWatch = null;
+    start(receiver);
+  }, 1_000);
+  stopSerialWatch = () => clearInterval(timer);
 }
 
 function start(spec: ServiceSpec): void {
@@ -107,18 +116,8 @@ ensureDirs();
 
 // The USB node lives in sysfs but not in the container's /dev. Create it here;
 // keep checking while the board is absent so plug-in-later needs no restart.
-if (process.env.REPARTEE_DEV_CAPTURE !== "0") {
-  if (!watchSerial() && config.serialDevice.startsWith("/dev/")) {
-    console.log(
-      `[dev] waiting for ${config.serialDevice}; attach the board with usbipd`,
-    );
-    const timer = setInterval(() => {
-      watchSerial();
-    }, 1_000);
-    stopSerialWatch = () => clearInterval(timer);
-  }
-}
-
+// The receiver itself starts only once the device exists, so a missing board
+// produces one notice instead of a warning every second.
 // The worker is the single GPU owner and the OpenAI-compatible proxy. Start it
 // first: the web decides at boot whether question answering is available.
 const worker = workerService();
@@ -128,7 +127,12 @@ if (!(await waitHealthy(worker, 60_000))) {
   await shutdown(1);
 }
 
-for (const spec of appServices()) start(spec);
+const services = appServices();
+const receiver = services.find((spec) => spec.name === "receiver");
+for (const spec of services) {
+  if (spec !== receiver) start(spec);
+}
+if (receiver) startReceiverWhenReady(receiver);
 
 console.log("[dev] ready — Ctrl-C stops everything");
 await new Promise<void>(() => {});

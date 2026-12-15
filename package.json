@@ -7,6 +7,7 @@
   },
   "scripts": {
     "dev": "bun run dev.ts",
+    "dev:no-capture": "REPARTEE_DEV_CAPTURE=0 bun run dev.ts",
     "check": "tsc --noEmit && bun test tests/",
     "process": "bun run src/cli.ts process",
     "tree": "bun run src/cli.ts tree",

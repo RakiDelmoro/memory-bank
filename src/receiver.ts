@@ -636,6 +636,7 @@ export async function runSerial(
   process.once("SIGTERM", stop);
 
   log.info(`serial: reading ${serialPath}, writing to ${outDir}`);
+  let openFailure = "";
   try {
     while (!stopping) {
       const port = new SerialPort({
@@ -668,13 +669,14 @@ export async function runSerial(
       try {
         await port.open();
         opened = true;
+        openFailure = "";
         log.info(`serial: ${serialPath} open`);
       } catch (error) {
-        log.warn(
-          `serial: open ${serialPath} failed: ${
-            error instanceof Error ? error.message : String(error)
-          }`,
-        );
+        const message = error instanceof Error ? error.message : String(error);
+        if (message !== openFailure) {
+          log.warn(`serial: open ${serialPath} failed: ${message}`);
+          openFailure = message;
+        }
         port.removeAllListeners();
         await port.close().catch(() => {});
         activePort = null;
