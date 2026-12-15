@@ -89,8 +89,6 @@ const NODE_SIZE_EXPONENT = 0.3;
 /** Names are invisible at fit and fade in as you zoom, as in Obsidian. */
 const LABEL_FADE_START = 0.55;
 const LABEL_FADE_END = 1.1;
-/** Only MD notes are shown at rest, so the title budget can be larger. */
-const REST_LABEL_LIMIT = 24;
 /** Viewport kept clear for the brand above and the controls below. */
 const PAD_X = 90;
 const PAD_TOP = 104;
@@ -212,7 +210,9 @@ const queryState = {
   phase: "idle" as "idle" | "checking" | "verifying" | "answering" | "done",
   current: new Set<string>(),
   visited: new Set<string>(),
+  trail: [] as string[],
   sources: new Set<string>(),
+  sourceIndex: new Map<string, number>(),
   hasSources: false,
 };
 
@@ -1075,6 +1075,28 @@ function draw(): void {
     return 0;
   };
 
+  if (queryLive && queryState.trail.length > 1) {
+    ctx.save();
+    ctx.strokeStyle = "rgba(95, 230, 255, 0.34)";
+    ctx.lineWidth = 1.1;
+    ctx.setLineDash([4, 7]);
+    ctx.lineDashOffset = REDUCED_MOTION ? 0 : -time * 22;
+    ctx.beginPath();
+    let started = false;
+    for (const id of queryState.trail) {
+      const node = nodeById.get(id);
+      if (!node?.visible) continue;
+      if (!started) {
+        ctx.moveTo(node.sx, node.sy);
+        started = true;
+      } else {
+        ctx.lineTo(node.sx, node.sy);
+      }
+    }
+    ctx.stroke();
+    ctx.restore();
+  }
+
   const anchors = currentBundleAnchors();
   // Curved links first. At rest only the strongest fifth by weight is drawn;
   // hovering any node reveals the rest. Curves leave and enter through shared
@@ -1223,10 +1245,13 @@ function draw(): void {
     const queryVisited =
       queryLive && !queryCurrent && queryState.visited.has(node.id);
     const querySource = querySourcesLit && queryState.sources.has(node.id);
+    const pulse = REDUCED_MOTION
+      ? 1
+      : 0.72 + 0.28 * Math.sin(time * 5.2 + node.phase);
     if (queryCurrent || querySource) {
       const glow = glowFor(starColor(node));
-      const glowRadius = Math.max(28, node.sr * 6);
-      ctx.globalAlpha = 0.42;
+      const glowRadius = Math.max(28, node.sr * 6) * (0.9 + 0.2 * pulse);
+      ctx.globalAlpha = querySource ? 0.5 : 0.34 + 0.2 * pulse;
       ctx.drawImage(
         glow,
         node.sx - glowRadius,
@@ -1236,16 +1261,69 @@ function draw(): void {
       );
       ctx.globalAlpha = 1;
       ctx.strokeStyle = "#e8f4ff";
-      ctx.lineWidth = 1.6;
+      ctx.lineWidth = querySource ? 1.8 : 1.3 + 0.5 * pulse;
       ctx.beginPath();
-      ctx.arc(node.sx, node.sy, node.sr + 7, 0, Math.PI * 2);
+      ctx.arc(node.sx, node.sy, node.sr + 7 + (queryCurrent ? pulse * 1.8 : 0), 0, Math.PI * 2);
       ctx.stroke();
+      if (queryCurrent && queryState.phase === "verifying") {
+        // Focus reticle around the note currently being verified.
+        ctx.strokeStyle = "#f2c46d";
+        ctx.lineWidth = 1.1;
+        ctx.save();
+        ctx.setLineDash([3, 5]);
+        ctx.lineDashOffset = REDUCED_MOTION ? 0 : -time * 18;
+        ctx.beginPath();
+        ctx.arc(node.sx, node.sy, node.sr + 12 + pulse * 2, 0, Math.PI * 2);
+        ctx.stroke();
+        ctx.restore();
+        const reach = node.sr + 16 + pulse * 2;
+        ctx.beginPath();
+        for (const angle of [0, Math.PI / 2, Math.PI, (3 * Math.PI) / 2]) {
+          const cx = Math.cos(angle);
+          const cy = Math.sin(angle);
+          ctx.moveTo(node.sx + cx * reach, node.sy + cy * reach);
+          ctx.lineTo(node.sx + cx * (reach + 5), node.sy + cy * (reach + 5));
+        }
+        ctx.stroke();
+      } else if (queryCurrent) {
+        ctx.strokeStyle = "rgba(95, 230, 255, 0.55)";
+        ctx.lineWidth = 1;
+        ctx.save();
+        ctx.setLineDash([2, 5]);
+        ctx.lineDashOffset = REDUCED_MOTION ? 0 : -time * 16;
+        ctx.beginPath();
+        ctx.arc(node.sx, node.sy, node.sr + 12 + pulse * 2, 0, Math.PI * 2);
+        ctx.stroke();
+        ctx.restore();
+      }
+      if (querySource) {
+        const index = queryState.sourceIndex.get(node.id);
+        if (index !== undefined) {
+          const bx = node.sx + node.sr + 10;
+          const by = node.sy - node.sr - 10;
+          ctx.save();
+          ctx.globalAlpha = 1;
+          ctx.fillStyle = "#04060b";
+          ctx.strokeStyle = "#5fe6ff";
+          ctx.lineWidth = 1;
+          ctx.beginPath();
+          ctx.arc(bx, by, 7, 0, Math.PI * 2);
+          ctx.fill();
+          ctx.stroke();
+          ctx.fillStyle = "#e8f4ff";
+          ctx.font = `10px ${MONO}`;
+          ctx.textAlign = "center";
+          ctx.textBaseline = "middle";
+          ctx.fillText(String(index + 1), bx, by + 0.5);
+          ctx.restore();
+        }
+      }
     } else if (queryVisited) {
       ctx.strokeStyle = "#5fe6ff";
-      ctx.globalAlpha = 0.5;
+      ctx.globalAlpha = 0.42 + 0.16 * pulse;
       ctx.lineWidth = 0.9;
       ctx.beginPath();
-      ctx.arc(node.sx, node.sy, node.sr + 4, 0, Math.PI * 2);
+      ctx.arc(node.sx, node.sy, node.sr + 4 + pulse, 0, Math.PI * 2);
       ctx.stroke();
     }
 
@@ -1294,7 +1372,12 @@ function draw(): void {
   }
   ctx.globalAlpha = 1;
 
-  drawLabels(tierOf, Boolean(light), anchors, light?.core);
+  if (light) {
+    drawLabels(tierOf, anchors, light.core);
+  } else {
+    lastLabels = [];
+    labelCache = null;
+  }
   const perf = window.__brainPerf;
   if (perf) {
     perf.lastDrawAt = performance.now();
@@ -1378,12 +1461,11 @@ function graphViewKey(): string {
   ].join("|");
 }
 
-function labelCacheKey(light: boolean): string {
+function labelCacheKey(): string {
   return [
     graphViewKey(),
     state.hovered?.id ?? "",
     state.focused?.id ?? "",
-    light ? "lit" : "rest",
   ].join("|");
 }
 
@@ -1429,11 +1511,9 @@ function labelInsideBrain(box: LabelBox): boolean {
 function labelHitsLink(
   box: LabelBox,
   anchors: Map<string, { x: number; y: number }>,
-  light: boolean,
 ): boolean {
   for (const link of links) {
     if (!link.a.visible || !link.b.visible) continue;
-    if (!light && !link.defaultVisible) continue;
     const curve = linkCurve(link, anchors);
     for (let step = 0; step <= 20; step += 1) {
       const point = linkPoint(link, curve, step / 20);
@@ -1466,12 +1546,11 @@ function leaderEnd(node: GraphNode, box: LabelBox): { x: number; y: number } {
 
 function drawLabels(
   tierOf: (node: GraphNode) => number,
-  light: boolean,
   anchors: Map<string, { x: number; y: number }>,
   core?: Set<string>,
 ): void {
   ctx.textBaseline = "top";
-  const cacheKey = labelCacheKey(light);
+  const cacheKey = labelCacheKey();
   if (labelCache?.key === cacheKey) {
     lastLabels = labelCache.labels;
     ctx.drawImage(labelCache.layer, 0, 0, view.width, view.height);
@@ -1499,7 +1578,7 @@ function drawLabels(
   }
 
   const eligible = nodes
-    .filter((node) => node.visible && tierOf(node) > 0)
+    .filter((node) => node.visible && tierOf(node) >= 1)
     .filter(
       (node) =>
         node.kind === "conversation" ||
@@ -1511,15 +1590,15 @@ function drawLabels(
 
   const named = eligible
     .map((node) => {
-      const forced = node === state.focused || node === state.hovered;
-      const coreKey = Boolean(core?.has(node.id) && node.kind === "key");
+      const forced =
+        node === state.focused ||
+        node === state.hovered ||
+        Boolean(core?.has(node.id));
       const alpha = forced
         ? 1
-        : coreKey
-          ? 0.92
-          : node.kind === "conversation"
-            ? Math.max(0.82, zoomFade)
-            : Math.max(0.72, zoomFade) * (node.refs.length >= 2 ? 1 : 0.86);
+        : node.kind === "conversation"
+          ? Math.max(0.82, zoomFade)
+          : Math.max(0.72, zoomFade) * (node.refs.length >= 2 ? 1 : 0.86);
       return { node, alpha };
     })
     .filter((item) => item.alpha > 0.02)
@@ -1527,7 +1606,6 @@ function drawLabels(
 
   const selected: LabelPlacement[] = [];
   for (const { node, alpha } of named) {
-    if (!light && selected.length >= REST_LABEL_LIMIT) break;
     const fontSize = node.kind === "conversation" ? 13 : 10;
     ctx.font = node.kind === "conversation" ? `${fontSize}px ${SERIF}` : `${fontSize}px ${MONO}`;
     const widths = node.kind === "conversation" ? [280, 240, 200] : [300, 250, 200];
@@ -1595,7 +1673,7 @@ function drawLabels(
         ] as const) {
           if (!labelInsideBrain(box)) continue;
           if (placed.some((other) => overlapBox(box, other))) continue;
-          if (labelHitsLink(box, anchors, light)) continue;
+          if (labelHitsLink(box, anchors)) continue;
           candidates.push({
             text,
             lines,
@@ -1631,7 +1709,7 @@ function drawLabels(
           const box = { x, y, w: boxW, h: boxH };
           if (!labelInsideBrain(box)) continue;
           if (placed.some((other) => overlapBox(box, other))) continue;
-          if (labelHitsLink(box, anchors, light)) continue;
+          if (labelHitsLink(box, anchors)) continue;
           const distance = Math.hypot(x + boxW / 2 - node.sx, y + boxH / 2 - node.sy);
           if (!best || distance < best.distance) best = { box, distance };
         }
@@ -1822,6 +1900,8 @@ window.__brainDebug = brainDebug;
 window.__brainPerf = { draws: [], lastDrawAt: 0, lastDrawMs: 0 };
 
 let renderQueued = false;
+let queryAnimFrame = 0;
+let queryAnimLast = 0;
 
 /** Repaint only when something changed; the graph is otherwise idle. */
 function scheduleRender(): void {
@@ -1831,6 +1911,27 @@ function scheduleRender(): void {
     renderQueued = false;
     draw();
   });
+}
+
+function startQueryAnimation(): void {
+  if (REDUCED_MOTION || queryAnimFrame) return;
+  const tick = (now: number): void => {
+    if (!queryState.active) {
+      queryAnimFrame = 0;
+      return;
+    }
+    if (now - queryAnimLast >= 40) {
+      queryAnimLast = now;
+      draw();
+    }
+    queryAnimFrame = requestAnimationFrame(tick);
+  };
+  queryAnimFrame = requestAnimationFrame(tick);
+}
+
+function stopQueryAnimation(): void {
+  if (queryAnimFrame) cancelAnimationFrame(queryAnimFrame);
+  queryAnimFrame = 0;
 }
 
 function nodeAt(px: number, py: number): GraphNode | null {
@@ -2117,9 +2218,12 @@ function closePanel(): void {
 }
 
 function clearQueryHighlight(): void {
+  stopQueryAnimation();
   queryState.current.clear();
   queryState.visited.clear();
+  queryState.trail.length = 0;
   queryState.sources.clear();
+  queryState.sourceIndex.clear();
   queryState.hasSources = false;
   queryState.phase = "idle";
   labelCache = null;
@@ -2194,11 +2298,14 @@ function hideQueryHud(): void {
 }
 
 function beginQueryState(): void {
+  stopQueryAnimation();
   queryState.active = true;
   queryState.phase = "checking";
   queryState.current.clear();
   queryState.visited.clear();
+  queryState.trail.length = 0;
   queryState.sources.clear();
+  queryState.sourceIndex.clear();
   queryState.hasSources = false;
   labelCache = null;
   scheduleRender();
@@ -2206,6 +2313,7 @@ function beginQueryState(): void {
 
 function applyQueryProgress(event: QueryProgressEvent): void {
   if (!queryState.active) return;
+  startQueryAnimation();
   const toId = (id: string): string => (id.startsWith("c:") ? id : `c:${id}`);
   const titleOf = (id: string): string => nodeById.get(toId(id))?.label ?? id;
   if (event.kind === "checking") {
@@ -2215,13 +2323,15 @@ function applyQueryProgress(event: QueryProgressEvent): void {
         .map(toId)
         .filter((id) => nodeById.get(id)?.kind === "conversation"),
     );
-    for (const id of queryState.current) queryState.visited.add(id);
-    const count = queryState.current.size;
+    const names = [...queryState.current].map(
+      (id) => nodeById.get(id)?.label ?? id,
+    );
+    const preview = names.slice(0, 2).join(" · ");
     showQueryHud(
-      count === 1
-        ? `Checking “${titleOf(event.ids[0] ?? "")}”…`
-        : count > 1
-          ? `Checking ${count} notes…`
+      names.length === 1
+        ? `Checking “${names[0]}”…`
+        : names.length > 1
+          ? `Checking ${names.length} notes · ${preview}${names.length > 2 ? " …" : ""}`
           : "Walking the memory-bank tree…",
     );
   } else if (event.kind === "verifying") {
@@ -2229,10 +2339,11 @@ function applyQueryProgress(event: QueryProgressEvent): void {
     const id = toId(event.id);
     queryState.current = new Set([id]);
     queryState.visited.add(id);
+    if (queryState.trail.at(-1) !== id) queryState.trail.push(id);
     showQueryHud(`Verifying “${titleOf(event.id)}”…`);
   } else if (event.kind === "rejected") {
     queryState.current.delete(toId(event.id));
-    showQueryHud(`Rejected “${titleOf(event.id)}” · continuing…`);
+    showQueryHud(`Rejected “${titleOf(event.id)}” · stepping back…`);
   } else if (event.kind === "sources") {
     queryState.phase = "answering";
     queryState.current = new Set(
@@ -2251,15 +2362,20 @@ function applyQueryProgress(event: QueryProgressEvent): void {
 }
 
 function applyQueryResult(result: AskResult): void {
+  stopQueryAnimation();
   queryState.active = false;
   queryState.phase = "done";
   queryState.current.clear();
   queryState.visited.clear();
-  queryState.sources = new Set(
-    result.sessions
-      .map((id) => (id.startsWith("c:") ? id : `c:${id}`))
-      .filter((id) => nodeById.has(id)),
-  );
+  queryState.trail.length = 0;
+  queryState.sources.clear();
+  queryState.sourceIndex.clear();
+  result.sessions.forEach((id, index) => {
+    const nodeId = id.startsWith("c:") ? id : `c:${id}`;
+    if (!nodeById.has(nodeId)) return;
+    queryState.sources.add(nodeId);
+    queryState.sourceIndex.set(nodeId, index);
+  });
   queryState.hasSources = queryState.sources.size > 0;
   labelCache = null;
   scheduleRender();
@@ -2445,11 +2561,14 @@ async function sendAsk(query: string): Promise<void> {
     hideQueryHud();
     openAnswerPanel(text, result.answer || "No answer returned.", result.sessions);
   } catch (error) {
+    stopQueryAnimation();
     queryState.active = false;
     queryState.phase = "idle";
     queryState.current.clear();
     queryState.visited.clear();
+    queryState.trail.length = 0;
     queryState.sources.clear();
+    queryState.sourceIndex.clear();
     queryState.hasSources = false;
     labelCache = null;
     scheduleRender();
