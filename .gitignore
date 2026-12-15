@@ -30,6 +30,7 @@ __pycache__/
 .pytest_cache/
 speaker_a.flac
 *.mp4
+!assets/memory-bank-demo.mp4
 node_modules/
 web/dist/
 .env

@@ -8,6 +8,10 @@
   A private, offline conversation recorder that turns room audio into a searchable knowledge base.
 </p>
 
+<p align="center">
+  <a href="assets/memory-bank-demo.mp4"><strong>▶ Watch the Memory Bank demo</strong></a>
+</p>
+
 Memory Bank captures conversations from a custom ESP32 microphone array, transcribes
 them locally, and indexes each recording with a local language model. The archive is
 plain Markdown: there is no cloud service, database, embedding index, or vector store.
