@@ -34,6 +34,23 @@ export class InferenceUnavailableError extends Error {
   }
 }
 
+/** Background LLM work yielded the GPU to a foreground query. Retry later. */
+export class BackgroundPreemptedError extends Error {
+  constructor(message = "background language-model work was preempted") {
+    super(message);
+    this.name = "BackgroundPreemptedError";
+  }
+}
+
+export function isPreemption(error: unknown): boolean {
+  return (
+    error instanceof BackgroundPreemptedError ||
+    (error instanceof Error && error.name === "BackgroundPreemptedError")
+  );
+}
+
+export type LlmPriority = "query" | "background";
+
 function endpoint(base: string, path: string): string {
   return new URL(path, base.endsWith("/") ? base : `${base}/`).toString();
 }
@@ -42,12 +59,16 @@ async function postJson(
   url: string,
   body: unknown,
   timeoutMs: number,
+  priority: LlmPriority,
 ): Promise<unknown> {
   let response: Response;
   try {
     response = await fetch(url, {
       method: "POST",
-      headers: { "content-type": "application/json" },
+      headers: {
+        "content-type": "application/json",
+        "x-repartee-priority": priority,
+      },
       body: JSON.stringify(body),
       signal: AbortSignal.timeout(timeoutMs),
     });
@@ -59,6 +80,9 @@ async function postJson(
   if (!response.ok) {
     const text = await response.text().catch(() => "");
     const detail = text.slice(0, 500);
+    if (response.status === 409) {
+      throw new BackgroundPreemptedError(detail || `${url}: preempted`);
+    }
     if (response.status >= 500 || response.status === 429) {
       throw new InferenceUnavailableError(
         `${url}: HTTP ${response.status} ${detail}`,
@@ -111,17 +135,25 @@ export class InferenceClient {
   readonly url: string;
   readonly model: string;
   readonly timeoutMs: number;
+  readonly priority: LlmPriority;
 
   constructor(
     options: {
       url?: string;
       model?: string;
       timeoutMs?: number;
+      priority?: LlmPriority;
     } = {},
   ) {
     this.url = options.url ?? config.inferenceUrl;
     this.model = options.model ?? config.inferenceModel;
     this.timeoutMs = options.timeoutMs ?? config.inferenceTimeoutMs;
+    this.priority = options.priority ?? "query";
+  }
+
+  /** Foreground queries include the model-load window; background work is abortable. */
+  private completionTimeout(): number {
+    return this.priority === "query" ? config.queryTimeoutMs : this.timeoutMs;
   }
 
   async health(): Promise<boolean> {
@@ -150,6 +182,7 @@ export class InferenceClient {
         stream: false,
       },
       timeoutMs,
+      this.priority,
     );
     return cleanText(messageContent(payload));
   }
@@ -176,6 +209,7 @@ export class InferenceClient {
         response_format: { type: "json_schema", json_schema: schema },
       },
       timeoutMs,
+      this.priority,
     );
     // Not cleanText: it collapses whitespace, which would corrupt JSON.
     const text = messageContent(payload);
@@ -230,7 +264,7 @@ export class InferenceClient {
 
   /** Raw completion with an explicit prompt, for callers that own their own. */
   async askRaw(messages: unknown[], maxTokens: number): Promise<string> {
-    return this.generate(messages, maxTokens, config.answerTimeoutMs);
+    return this.generate(messages, maxTokens, this.completionTimeout());
   }
 
   /**
@@ -243,7 +277,12 @@ export class InferenceClient {
     maxTokens: number,
     schema: JsonSchema,
   ): Promise<T> {
-    return this.generateJson<T>(messages, maxTokens, schema, config.answerTimeoutMs);
+    return this.generateJson<T>(
+      messages,
+      maxTokens,
+      schema,
+      this.completionTimeout(),
+    );
   }
 
   async ask(
@@ -266,7 +305,7 @@ export class InferenceClient {
         },
       ],
       config.answerMaxTokens,
-      config.answerTimeoutMs,
+      this.completionTimeout(),
     );
   }
 }

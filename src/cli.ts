@@ -3,8 +3,11 @@ import { basename, resolve } from "node:path";
 import { parseArgs } from "node:util";
 
 import { config, ensureDirs } from "./config.ts";
-import { AsrTranscriber } from "./asr.ts";
-import { RemoteTranscriber, modelServerHealthy } from "./asr-client.ts";
+import {
+  AsrTranscriber,
+  RemoteTranscriber,
+  modelServerHealthy,
+} from "./asr.ts";
 import { InferenceClient } from "./inference.ts";
 import { ModelManager } from "./model-manager.ts";
 import { startModelServer } from "./model-server.ts";
@@ -13,18 +16,17 @@ import { logger } from "./log.ts";
 import { runSerial } from "./receiver.ts";
 import { askTree } from "./tree.ts";
 import { LlmNavigator } from "./tree-llm.ts";
-import { extractKeys } from "./keys.ts";
-import { applyIndexCard } from "./index-card.ts";
+import { applyIndexCard, extractKeys } from "./metadata.ts";
 import { startServer, SearchService } from "./api.ts";
 import {
-  buildEntry,
   errorPath,
+  indexTranscript,
   runWorker,
   skipPath,
   transcribeRecording,
+  type EnrichEntry,
   type Transcriber,
 } from "./worker.ts";
-import type { EntryRow } from "./types.ts";
 
 const log = logger("cli");
 
@@ -61,6 +63,20 @@ async function receiver(args: string[]): Promise<void> {
   );
 }
 
+function entryEnricher(root: string, inference: InferenceClient): EnrichEntry {
+  return async (entry) => {
+    const keys = await extractKeys(entry.transcript, inference);
+    if (!keys.length) {
+      throw new Error(`${entry.id}: no search keys could be extracted`);
+    }
+    const updated = await applyIndexCard(entry, root, keys, inference);
+    log.info(
+      `${entry.id}: ${keys.length} keys${updated.title ? `, "${updated.title}"` : ", untitled"}`,
+    );
+    return { ...updated, keys };
+  };
+}
+
 async function worker(args: string[]): Promise<void> {
   const parsed = valuesOf(args, {
     "knowledge-base": { type: "string" },
@@ -72,25 +88,9 @@ async function worker(args: string[]): Promise<void> {
   const recordings = resolve(text(parsed.values.recordings, config.recordingsDir));
   const manager = new ModelManager();
   const server = startModelServer(manager);
-  const inference = new InferenceClient();
+  const inference = new InferenceClient({ priority: "background" });
   const transcriber: Transcriber = {
     transcribe: (path) => manager.transcribe(path),
-  };
-  // Keys are extracted here, from the transcript, so the tree has its lexical
-  // anchors the moment the conversation is stored. There is no index to ingest.
-  // The title is a label for the graph, so a model that cannot write one is not
-  // a failed job.
-  const onStored = async (entry: EntryRow): Promise<void> => {
-    const stored = knowledgeBase.read(entry.path);
-    const keys = await extractKeys(stored.transcript, inference);
-    if (!keys.length) {
-      throw new Error(`${entry.id}: no search keys could be extracted`);
-    }
-    const updated = await applyIndexCard(stored, root, keys, inference);
-    knowledgeBase.write(root, { ...updated, keys }, true);
-    log.info(
-      `${entry.id}: ${keys.length} keys${updated.title ? `, "${updated.title}"` : ", untitled"}`,
-    );
   };
 
   let stopping = false;
@@ -111,8 +111,8 @@ async function worker(args: string[]): Promise<void> {
       transcriber,
       summarizer: inference,
       once: flag(parsed.values.once),
-      onStored,
-      idle: () => manager.idle(),
+      enrich: entryEnricher(root, inference),
+      warm: () => manager.warmLlm(),
     });
   } finally {
     await stop();
@@ -285,21 +285,12 @@ async function main(): Promise<void> {
     const stored = await transcribeRecording(audioPath, asr, {
       force: force && flag(parsed.values.retranscribe),
     });
-    const row = await buildEntry(
-      stored,
-      { summarize: (text) => inference.summarize(text) },
-      root,
-      { force },
-    );
-    // Keys are what the tree navigates by, so a conversation without them is
-    // unreachable; treat a failure here as a failed job, not a stored entry.
-    // The title is only a label for the graph, so a model that cannot write
-    // one leaves the conversation untitled instead of failing the job.
-    const entry = knowledgeBase.read(row.path);
-    const keys = await extractKeys(entry.transcript, inference);
-    if (!keys.length) throw new Error(`${row.id}: no search keys extracted`);
-    const updated = await applyIndexCard(entry, root, keys, inference);
-    knowledgeBase.write(root, { ...updated, keys }, true);
+    // Summary, keys, and index card are staged in memory; the Markdown note
+    // is written once so an interruption cannot leave a half-indexed entry.
+    const row = await indexTranscript(stored, inference, root, {
+      force,
+      enrich: entryEnricher(root, inference),
+    });
     for (const marker of [errorPath(audioPath), skipPath(audioPath)]) {
       try {
         unlinkSync(marker);
@@ -307,7 +298,7 @@ async function main(): Promise<void> {
         // No marker to clear.
       }
     }
-    print({ ...row, ...updated, keys });
+    print(row);
     return;
   }
 

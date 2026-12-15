@@ -1,17 +1,16 @@
 /**
- * Structured index cards for conversation nodes.
- *
- * A title alone cannot say what a recording contains. This pass reads the
- * whole transcript — directly when it fits, or as per-part notes for long
- * recordings — and writes a title, gist, topics, entities, decisions, and
- * open questions. The raw summary remains the human-readable detail; the
- * index card is the scannable frontmatter.
+ * LLM-derived metadata for a conversation note: index card, search keys, and
+ * title. All three are staged before the Markdown note is written, and a
+ * preemption propagates instead of falling back to degraded metadata.
  */
 
-import { InferenceClient, type JsonSchema } from "./inference.ts";
+import {
+  InferenceClient,
+  isPreemption,
+  type JsonSchema,
+} from "./inference.ts";
 import * as knowledgeBase from "./knowledge-base.ts";
 import { logger } from "./log.ts";
-import { extractTitle, normalizeTitle } from "./titles.ts";
 import type { Entry } from "./types.ts";
 
 const log = logger("index-card");
@@ -303,6 +302,7 @@ export async function applyIndexCard(
       client,
     );
   } catch (error) {
+    if (isPreemption(error)) throw error;
     log.warn(`index card failed for ${entry.id}; keeping existing metadata`, error);
   }
 
@@ -316,4 +316,188 @@ export async function applyIndexCard(
     decisions: card?.decisions.length ? card.decisions : entry.decisions,
     questions: card?.questions.length ? card.questions : entry.questions,
   };
+}
+
+/* ---------- search keys ---------- */
+
+export const KEY_PROMPT =
+  "Extract search keys from a conversation transcript. Keys are the specific " +
+  "words someone would use to find this conversation later: people's names, " +
+  "places, products, technical terms, project names, and distinctive numbers " +
+  "with their units. Use the transcript's own wording. Do not add generic " +
+  "words like meeting, discussion, conversation, or work, and never output " +
+  "the words from this instruction as keys. " +
+  'Example for a transcript about anchoring steel: {"keys":["I-beam","U-channel",' +
+  '"flat bar","4mm","weld","Angela"]}. ' +
+  "Reply with JSON only: {\"keys\":[\"term\",\"term\"]}. Give 8 to 20 keys, " +
+  "most distinctive first.";
+
+/** Words that carry no retrieval value, so a sloppy model cannot add them. */
+const GENERIC_KEY: Record<string, true> = {
+  meeting: true, meetings: true, discussion: true, discussions: true,
+  conversation: true, conversations: true, work: true, working: true,
+  talk: true, talking: true, said: true, says: true, people: true,
+  person: true, thing: true, things: true, time: true, day: true,
+  today: true, yeah: true, okay: true, like: true, just: true,
+  know: true, think: true, going: true, really: true, actually: true,
+  summary: true, transcript: true, question: true, answer: true,
+  topic: true, topics: true,
+  // A small model sometimes echoes the instruction's own vocabulary back as
+  // keys; these are never in a transcript, so they are safe to drop.
+  "search keys": true, key: true, keys: true, term: true, terms: true,
+  "technical term": true, "project name": true, "number with unit": true,
+  product: true, place: true, name: true, names: true, word: true,
+  words: true, phrase: true, phrases: true, example: true,
+};
+
+const MAX_KEYS = 24;
+const MAX_KEY_LENGTH = 48;
+
+export function normalizeKeys(raw: unknown): string[] {
+  if (!Array.isArray(raw)) return [];
+  const out: string[] = [];
+  for (const item of raw) {
+    if (typeof item !== "string") continue;
+    const key = item.trim().replace(/\s+/g, " ");
+    if (!key || key.length > MAX_KEY_LENGTH) continue;
+    if (GENERIC_KEY[key.toLowerCase()]) continue;
+    if (out.some((existing) => existing.toLowerCase() === key.toLowerCase())) continue;
+    out.push(key);
+    if (out.length >= MAX_KEYS) break;
+  }
+  return out;
+}
+
+export const KEY_SCHEMA: JsonSchema = {
+  name: "search_keys",
+  schema: {
+    type: "object",
+    properties: {
+      keys: { type: "array", items: { type: "string" }, maxItems: MAX_KEYS },
+    },
+    required: ["keys"],
+  },
+};
+
+interface KeysReply {
+  keys: string[];
+}
+
+/**
+ * Keys for one transcript. A model that returns nothing usable falls back to
+ * the transcript's own distinctive terms so the conversation stays searchable.
+ */
+export async function extractKeys(
+  transcript: string,
+  client: InferenceClient = new InferenceClient(),
+): Promise<string[]> {
+  const text = transcript.trim();
+  if (!text) return [];
+  try {
+    const reply = await client.askJson<KeysReply>(
+      [
+        { role: "system", content: KEY_PROMPT },
+        { role: "user", content: text.slice(0, 12_000) },
+      ],
+      384,
+      KEY_SCHEMA,
+    );
+    const keys = normalizeKeys(reply.keys);
+    if (keys.length) return keys;
+    log.warn("key extraction returned nothing usable; falling back to transcript terms");
+  } catch (error) {
+    if (isPreemption(error)) throw error;
+    log.warn("key extraction failed; falling back to transcript terms", error);
+  }
+  return fallbackKeys(text);
+}
+
+/** Capitalized terms and numbers, most frequent first. */
+export function fallbackKeys(transcript: string): string[] {
+  const counts = new Map<string, number>();
+  const midSentence = new Set<string>();
+  const pattern = /\b(?:[A-Z][a-zA-Z0-9-]{2,}|\d[\d,.]*\s?(?:m|mm|kg|GB|MB|%|PHP|USD)?)\b/g;
+  const sentenceStart = /(?:^|[.!?]\s+|\n)\s*$/;
+  for (const match of transcript.matchAll(pattern)) {
+    const term = match[0].trim();
+    if (GENERIC_KEY[term.toLowerCase()]) continue;
+    counts.set(term, (counts.get(term) ?? 0) + 1);
+    const before = transcript.slice(Math.max(0, match.index - 2), match.index);
+    if (!sentenceStart.test(before)) midSentence.add(term);
+  }
+  return [...counts.entries()]
+    .filter(([term, count]) => count > 1 || midSentence.has(term))
+    .sort((left, right) => right[1] - left[1] || (left[0] < right[0] ? -1 : 1))
+    .slice(0, MAX_KEYS)
+    .map(([term]) => term);
+}
+
+/* ---------- conversation titles ---------- */
+
+export const TITLE_PROMPT =
+  "Write a title for this conversation. At most 8 words. A plain noun phrase " +
+  "naming the specific subject: the material, part, product, or decision. " +
+  "Use the conversation's own wording. No quotes, no final period, and never " +
+  "the words conversation, discussion, meeting, or chat.";
+
+export const TITLE_SCHEMA: JsonSchema = {
+  name: "conversation_title",
+  schema: {
+    type: "object",
+    properties: { title: { type: "string" } },
+    required: ["title"],
+  },
+};
+
+const MAX_TITLE_WORDS = 8;
+const MAX_TITLE_LENGTH = 60;
+const TITLE_TRANSCRIPT_CHARS = 6_000;
+const TITLE_MAX_TOKENS = 768;
+
+const GENERIC_TITLE: Record<string, true> = {
+  conversation: true, discussion: true, meeting: true, chat: true,
+  talk: true, transcript: true, summary: true, untitled: true,
+};
+
+export function normalizeTitle(raw: unknown): string | null {
+  if (typeof raw !== "string") return null;
+  const cleaned = raw
+    .replace(/\s+/g, " ")
+    .trim()
+    .replace(/^[\s"'“”‘’.!?]+|[\s"'“”‘’.!?]+$/g, "");
+  const words = cleaned.split(" ").filter(Boolean).slice(0, MAX_TITLE_WORDS);
+  if (!words.length) return null;
+  let title = words.join(" ");
+  if (title.length > MAX_TITLE_LENGTH) {
+    const cut = title.slice(0, MAX_TITLE_LENGTH);
+    title = cut.slice(0, cut.lastIndexOf(" ")) || cut;
+  }
+  return GENERIC_TITLE[title.toLowerCase()] ? null : title;
+}
+
+export async function extractTitle(
+  entry: { summary: string; transcript: string },
+  client: InferenceClient = new InferenceClient(),
+): Promise<string | null> {
+  const source =
+    entry.summary.trim() ||
+    entry.transcript.trim().slice(0, TITLE_TRANSCRIPT_CHARS);
+  if (!source) return null;
+  try {
+    const reply = await client.askJson<{ title: string }>(
+      [
+        { role: "system", content: TITLE_PROMPT },
+        { role: "user", content: source },
+      ],
+      TITLE_MAX_TOKENS,
+      TITLE_SCHEMA,
+    );
+    const title = normalizeTitle(reply.title);
+    if (title) return title;
+    log.warn("title extraction returned nothing usable");
+  } catch (error) {
+    if (isPreemption(error)) throw error;
+    log.warn("title extraction failed; the conversation stays untitled", error);
+  }
+  return null;
 }

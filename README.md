@@ -55,7 +55,10 @@ flowchart LR
 - Bun 1.4+ and the model files described below.
 
 The two models do not fit on an 8 GB card simultaneously. The worker unloads one
-before loading the other; a user query preempts ASR.
+before loading the other. The LLM stays warm while idle; a user query preempts
+background indexing and ASR, and background indexing preempts ASR. Set
+`REPARTEE_PRELOAD_LLM=0` to skip idle warming, or
+`REPARTEE_ASR_QUIET_SECONDS=0` to swap to ASR immediately after a query.
 
 ## Quick start
 

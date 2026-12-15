@@ -54,6 +54,20 @@ export class SearchService {
     };
   }
 
+  /** Live worker model state for the ask panel's progress message. */
+  async modelStatus(): Promise<Record<string, unknown>> {
+    try {
+      const response = await fetch(
+        `http://${config.modelHost}:${config.modelPort}/models/status`,
+        { signal: AbortSignal.timeout(1_000) },
+      );
+      if (response.ok) return (await response.json()) as Record<string, unknown>;
+    } catch {
+      // The worker may be down; the UI treats this as unavailable.
+    }
+    return { ok: false, state: "unavailable" };
+  }
+
   async answer(payload: Record<string, unknown>): Promise<AskResult> {
     const query = stringField(payload, "query").trim();
     if (!query) {
@@ -198,6 +212,9 @@ export function startServer(service: SearchService): WebServer {
         }
         if (url.pathname === "/api/ask" && request.method === "POST") {
           return json(await service.answer(await parseBody(request)));
+        }
+        if (url.pathname === "/api/model-status" && request.method === "GET") {
+          return json(await service.modelStatus());
         }
         if (url.pathname === "/" || url.pathname === "/index.html") {
           return (

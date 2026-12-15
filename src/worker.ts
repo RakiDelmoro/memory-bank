@@ -2,8 +2,15 @@ import { existsSync, readFileSync, readdirSync, statSync, unlinkSync, writeFileS
 import { basename, join, relative, resolve } from "node:path";
 
 import { config } from "./config.ts";
-import { AsrUnavailableError, NonEnglishError } from "./asr.ts";
-import { InferenceUnavailableError } from "./inference.ts";
+import {
+  AsrPreemptedError,
+  AsrUnavailableError,
+  NonEnglishError,
+} from "./asr.ts";
+import {
+  BackgroundPreemptedError,
+  InferenceUnavailableError,
+} from "./inference.ts";
 import { ModelsBusyError } from "./model-manager.ts";
 import * as knowledgeBase from "./knowledge-base.ts";
 import * as transcripts from "./transcripts.ts";
@@ -154,29 +161,28 @@ export async function transcribeRecording(
   return stored;
 }
 
+export type EnrichEntry = (
+  entry: Entry,
+  stored: StoredTranscript,
+) => Promise<Entry>;
+
+export interface IndexOptions {
+  force?: boolean;
+  summaryEnabled?: boolean;
+  enrich?: EnrichEntry;
+}
+
 /**
- * Stage 2: transcript to knowledge-base entry.
- *
- * Reads the stored transcript, so re-summarising or re-extracting keys never
- * pays for speech-to-text again.
+ * Build the entry in memory. No file is written, so a preemption or model
+ * failure cannot strand a half-indexed Markdown note.
  */
-export async function buildEntry(
+async function draftEntry(
   stored: StoredTranscript,
   summarizer: Summarizer,
-  root: string,
-  options: { force?: boolean; summaryEnabled?: boolean } = {},
-): Promise<EntryRow> {
-  const force = options.force ?? false;
+  options: { summaryEnabled?: boolean } = {},
+): Promise<Entry> {
   const summaryEnabled = options.summaryEnabled ?? config.summaryEnabled;
   const sessionId = stored.id;
-  const existing = knowledgeBase.find(root, sessionId);
-  if (existing && !force) {
-    log.info(`${sessionId} already stored; skipping`);
-    const row = knowledgeBase.get(root, sessionId);
-    if (!row) throw new Error(`could not read stored entry ${sessionId}`);
-    return row;
-  }
-
   const text = stored.transcript.text.trim();
   if (!text) throw new Error(`empty transcript for ${sessionId}`);
 
@@ -191,7 +197,7 @@ export async function buildEntry(
   }
 
   const start = stored.startedAt;
-  const entry: Entry = {
+  return {
     id: sessionId,
     device: stored.device,
     startedAt: start,
@@ -212,8 +218,6 @@ export async function buildEntry(
     createdAt: new Date().toISOString().slice(0, 19),
     summary,
     transcript: text,
-    // The caller writes keys and the title after this entry is stored;
-    // `bun run process --force` recomputes them for one recording.
     title: null,
     gist: "",
     topics: [],
@@ -222,12 +226,45 @@ export async function buildEntry(
     questions: [],
     keys: [],
   };
+}
 
+/**
+ * Stage 2: stage summary + keys + index card, then write the Markdown once.
+ * A preemption or ordinary failure leaves no partial entry behind.
+ */
+export async function indexTranscript(
+  stored: StoredTranscript,
+  summarizer: Summarizer,
+  root: string,
+  options: IndexOptions = {},
+): Promise<EntryRow> {
+  const force = options.force ?? false;
+  const sessionId = stored.id;
+  const existing = knowledgeBase.find(root, sessionId);
+  if (existing && !force) {
+    log.info(`${sessionId} already stored; skipping`);
+    const row = knowledgeBase.get(root, sessionId);
+    if (!row) throw new Error(`could not read stored entry ${sessionId}`);
+    return row;
+  }
+
+  const draft = await draftEntry(stored, summarizer, options);
+  const entry = options.enrich ? await options.enrich(draft, stored) : draft;
   const written = knowledgeBase.write(root, entry, force);
   log.info(`${sessionId}: ${entry.status}, wrote ${written}`);
   const row = knowledgeBase.get(root, sessionId);
   if (!row) throw new Error(`could not read stored entry ${sessionId}`);
   return row;
+}
+
+/** Compatibility wrapper for callers that only need the summary stage. */
+export async function buildEntry(
+  stored: StoredTranscript,
+  summarizer: Summarizer,
+  root: string,
+  options: IndexOptions = {},
+): Promise<EntryRow> {
+  return indexTranscript(stored, summarizer, root, options);
 }
 
 function recordingFiles(root: string): string[] {
@@ -287,9 +324,13 @@ export async function transcribePending(
         log.info(`discarding ${basename(path)}: ${error.message}`);
         continue;
       }
+      if (error instanceof AsrPreemptedError) {
+        log.info(`preempted ${basename(path)} for a query; leaving queued`);
+        return processed;
+      }
       if (error instanceof ModelsBusyError) {
         log.debug(
-          `leaving ${basename(path)} queued for the query in flight: ${error.message}`,
+          `leaving ${basename(path)} queued for higher-priority work: ${error.message}`,
         );
         return processed;
       }
@@ -319,9 +360,7 @@ export async function storePending(
   root: string,
   recordings: string,
   summarizer: Summarizer,
-  options: {
-    onStored?: (entry: EntryRow) => Promise<void> | void;
-  } = {},
+  options: { enrich?: EnrichEntry } = {},
 ): Promise<number> {
   let processed = 0;
   for (const path of recordingFiles(recordings)) {
@@ -333,8 +372,7 @@ export async function storePending(
     if (!transcriptPath) continue;
     try {
       const stored = transcripts.read(transcriptPath);
-      const entry = await buildEntry(stored, summarizer, root);
-      await options.onStored?.(entry);
+      await indexTranscript(stored, summarizer, root, { enrich: options.enrich });
       try {
         unlinkSync(errorPath(path));
       } catch {
@@ -348,9 +386,15 @@ export async function storePending(
       processed += 1;
     } catch (error) {
       if (
-        error instanceof InferenceUnavailableError ||
+        error instanceof BackgroundPreemptedError ||
         error instanceof ModelsBusyError
       ) {
+        log.debug(
+          `pausing background indexing for ${basename(path)}: ${error.message}`,
+        );
+        return processed;
+      }
+      if (error instanceof InferenceUnavailableError) {
         log.warn(
           `language model unavailable; leaving ${basename(path)} queued: ${error.message}`,
         );
@@ -374,25 +418,30 @@ export async function runWorker(options: {
   transcriber: Transcriber;
   summarizer: Summarizer;
   once?: boolean;
-  onStored?: (entry: EntryRow) => Promise<void> | void;
-  /** Called after a poll with no pending work, to release idle models. */
-  idle?: () => Promise<void>;
+  enrich?: EnrichEntry;
+  /** Warm the language model when there is no pending work. */
+  warm?: () => Promise<void>;
 }): Promise<void> {
   log.info(`watching ${options.recordings}, writing ${options.root}`);
   for (;;) {
-    const transcribed = await transcribePending(
-      options.root,
-      options.recordings,
-      options.transcriber,
-    );
+    // Background indexing outranks new ASR: index what is already transcribed
+    // before swapping the resident LLM out for another recording.
     const stored = await storePending(
       options.root,
       options.recordings,
       options.summarizer,
-      { onStored: options.onStored },
+      { enrich: options.enrich },
     );
+    const transcribed =
+      stored > 0
+        ? 0
+        : await transcribePending(
+            options.root,
+            options.recordings,
+            options.transcriber,
+          );
     if (options.once) return;
-    if (!transcribed && !stored) await options.idle?.();
+    if (!transcribed && !stored) await options.warm?.();
     await Bun.sleep(Math.max(0.1, options.pollSeconds) * 1000);
   }
 }

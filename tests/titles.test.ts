@@ -1,8 +1,12 @@
 import { describe, expect, test } from "bun:test";
 
 import type { InferenceClient } from "../src/inference.ts";
-import { buildIndexCard, chooseTitle } from "../src/index-card.ts";
-import { extractTitle, normalizeTitle } from "../src/titles.ts";
+import {
+  buildIndexCard,
+  chooseTitle,
+  extractTitle,
+  normalizeTitle,
+} from "../src/metadata.ts";
 
 /** A model that answers with one reply, or fails. */
 function client(reply: { title: string } | Error): InferenceClient {

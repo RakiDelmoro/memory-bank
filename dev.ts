@@ -1,9 +1,38 @@
 import { config, ensureDirs } from "./src/config.ts";
 import { readLines } from "./src/lines.ts";
-import { ensureSerialNode } from "./src/serial-node.ts";
-import { appServices, workerService, type ServiceSpec } from "./src/services.ts";
+import { ensureSerialNode } from "./src/receiver.ts";
 
 const RESTART_MS = 2_000;
+
+interface ServiceSpec {
+  name: string;
+  cmd: string[];
+  env?: Record<string, string>;
+  health?: string;
+}
+
+function workerService(): ServiceSpec {
+  return {
+    name: "worker",
+    cmd: [process.execPath, "run", "src/cli.ts", "worker"],
+    health: `http://${config.modelHost}:${config.modelPort}/health`,
+  };
+}
+
+function appServices(): ServiceSpec[] {
+  const specs: ServiceSpec[] = [];
+  if (process.env.REPARTEE_DEV_CAPTURE !== "0") {
+    specs.push({
+      name: "receiver",
+      cmd: [process.execPath, "run", "src/cli.ts", "receiver"],
+    });
+  }
+  specs.push({
+    name: "web",
+    cmd: [process.execPath, "run", "src/cli.ts", "serve"],
+  });
+  return specs;
+}
 
 interface Child {
   spec: ServiceSpec;

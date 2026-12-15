@@ -2132,7 +2132,7 @@ function appendAskThinking(): HTMLElement {
       el("span", { class: "dot" }),
       el("span", { class: "dot" }),
       el("span", { class: "dot" }),
-      el("span", { text: "walking the tree…" }),
+      el("span", { class: "ask-thinking-label", text: "walking the tree…" }),
     ),
   );
   askLog.append(message);
@@ -2206,6 +2206,39 @@ async function sendAsk(query: string): Promise<void> {
   askStatus.textContent = "walking the tree · verifying transcripts";
   appendAskCopy("user", text);
   const thinking = appendAskThinking();
+  const thinkingLabel = thinking.querySelector<HTMLSpanElement>(".ask-thinking-label");
+  let settled = false;
+  let pollTimer = 0;
+  const applyModelStatus = (status: {
+    state?: string;
+    preempted?: string | null;
+  }): void => {
+    if (settled) return;
+    if (status.preempted === "asr") {
+      askStatus.textContent = "pausing transcription · loading language model first…";
+      if (thinkingLabel) thinkingLabel.textContent = "loading language model…";
+    } else if (status.preempted === "background-llm") {
+      askStatus.textContent = "pausing background indexing · loading language model first…";
+      if (thinkingLabel) thinkingLabel.textContent = "loading language model…";
+    } else if (status.state === "loading_llm") {
+      askStatus.textContent = "loading language model (first query can take a few minutes)…";
+      if (thinkingLabel) thinkingLabel.textContent = "loading language model…";
+    } else if (status.state === "llm") {
+      askStatus.textContent = "walking the tree · verifying transcripts";
+      if (thinkingLabel) thinkingLabel.textContent = "walking the tree…";
+    }
+  };
+  const pollModelStatus = async (): Promise<void> => {
+    if (settled) return;
+    try {
+      const response = await fetch("/api/model-status");
+      if (response.ok) applyModelStatus(await response.json());
+    } catch {
+      // Status polling is informational only.
+    }
+    if (!settled) pollTimer = window.setTimeout(() => void pollModelStatus(), 500);
+  };
+  void pollModelStatus();
   try {
     const response = await fetch("/api/ask", {
       method: "POST",
@@ -2235,6 +2268,8 @@ async function sendAsk(query: string): Promise<void> {
     );
     askStatus.textContent = "ask failed";
   } finally {
+    settled = true;
+    clearTimeout(pollTimer);
     askBusy = false;
     askPanel.classList.remove("busy");
     askInput.disabled = false;

@@ -1,9 +1,12 @@
 import { existsSync } from "node:fs";
 import { resolve } from "node:path";
 
-import { AsrUnavailableError, NonEnglishError } from "./asr.ts";
+import { AsrPreemptedError, AsrUnavailableError, NonEnglishError } from "./asr.ts";
 import { config } from "./config.ts";
-import { InferenceUnavailableError } from "./inference.ts";
+import {
+  BackgroundPreemptedError,
+  InferenceUnavailableError,
+} from "./inference.ts";
 import { logger } from "./log.ts";
 import { ModelsBusyError, type ModelManager } from "./model-manager.ts";
 import type { Transcript } from "./types.ts";
@@ -36,18 +39,18 @@ export function startModelServer(manager: ModelManager): { stop: () => void } {
     async fetch(request) {
       const url = new URL(request.url);
       try {
-        if (url.pathname === "/health") {
-          return json(manager.health());
+        if (url.pathname === "/health" || url.pathname === "/models/status") {
+          return json(manager.status());
         }
 
         if (url.pathname === "/models/load" && request.method === "POST") {
-          await manager.ensureLlm(true);
-          return json(manager.health());
+          await manager.ensureLlm("manual");
+          return json(manager.status());
         }
 
         if (url.pathname === "/models/unload" && request.method === "POST") {
           await manager.release(true);
-          return json(manager.health());
+          return json(manager.status());
         }
 
         if (url.pathname === "/asr/transcribe" && request.method === "POST") {
@@ -70,26 +73,40 @@ export function startModelServer(manager: ModelManager): { stop: () => void } {
             request.method === "GET" || request.method === "HEAD"
               ? undefined
               : await request.arrayBuffer();
-          return await manager.withLlm(async () => {
+          const priority =
+            request.headers.get("x-repartee-priority") === "background"
+              ? "background"
+              : "query";
+          return await manager.withLlm(priority, async (signal) => {
             const headers = new Headers(request.headers);
             headers.delete("host");
             headers.delete("content-length");
             headers.delete("connection");
-            const upstream = await fetch(
-              `http://127.0.0.1:${config.llamaPort}${url.pathname}${url.search}`,
-              { method: request.method, headers, body },
-            );
-            // Buffer so `withLlm` keeps the query counted until the body is
-            // complete; the clients use non-streaming JSON.
-            const payload = await upstream.arrayBuffer();
-            const responseHeaders = new Headers(upstream.headers);
-            responseHeaders.delete("content-encoding");
-            responseHeaders.delete("content-length");
-            responseHeaders.delete("transfer-encoding");
-            return new Response(payload, {
-              status: upstream.status,
-              headers: responseHeaders,
-            });
+            headers.delete("x-repartee-priority");
+            try {
+              const upstream = await fetch(
+                `http://127.0.0.1:${config.llamaPort}${url.pathname}${url.search}`,
+                { method: request.method, headers, body, signal },
+              );
+              // Buffer so `withLlm` keeps the job counted until the body is
+              // complete; the clients use non-streaming JSON.
+              const payload = await upstream.arrayBuffer();
+              const responseHeaders = new Headers(upstream.headers);
+              responseHeaders.delete("content-encoding");
+              responseHeaders.delete("content-length");
+              responseHeaders.delete("transfer-encoding");
+              return new Response(payload, {
+                status: upstream.status,
+                headers: responseHeaders,
+              });
+            } catch (error) {
+              if (signal.aborted) {
+                throw new BackgroundPreemptedError(
+                  "a query took priority over background indexing",
+                );
+              }
+              throw error;
+            }
           });
         }
 
@@ -108,6 +125,12 @@ export function startModelServer(manager: ModelManager): { stop: () => void } {
         }
         if (
           error instanceof ModelsBusyError ||
+          error instanceof BackgroundPreemptedError ||
+          error instanceof AsrPreemptedError
+        ) {
+          return json({ error: "preempted", detail: error.message }, 409);
+        }
+        if (
           error instanceof InferenceUnavailableError ||
           error instanceof AsrUnavailableError
         ) {

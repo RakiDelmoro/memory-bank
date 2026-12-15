@@ -1,19 +1,24 @@
+import { spawnSync } from "node:child_process";
 import {
+  chmodSync,
   closeSync,
   existsSync,
   ftruncateSync,
   fsyncSync,
   mkdirSync,
   openSync,
+  readFileSync,
   writeFileSync,
   writeSync,
 } from "node:fs";
-import { join } from "node:path";
+import { basename, join } from "node:path";
 import { SerialPort } from "bun-serial";
 
+import { config } from "./config.ts";
 import { logger } from "./log.ts";
 
 const log = logger("receiver");
+const serialLog = logger("serial");
 
 export const MAGIC = 0x43455243;
 export const VERSION = 1;
@@ -704,4 +709,59 @@ export async function runSerial(
     process.removeListener("SIGTERM", stop);
     await server.stop();
   }
+}
+
+let lastNodeFailure = "";
+
+function nodeFailure(message: string): false {
+  if (message !== lastNodeFailure) serialLog.warn(message);
+  lastNodeFailure = message;
+  return false;
+}
+
+/**
+ * Recreate the ttyACM node inside the container.
+ *
+ * usbipd attaches the board to Docker Desktop's VM, so the ttyACM device shows
+ * up in this container's sysfs but not in /dev (a fresh tmpfs). The devcontainer
+ * grants the major through --device-cgroup-rule, so `mknod` is enough.
+ */
+export function ensureSerialNode(path = config.serialDevice): boolean {
+  if (!path.startsWith("/dev/")) return existsSync(path);
+  if (existsSync(path)) return true;
+
+  const sysfs = `/sys/class/tty/${basename(path)}/dev`;
+  let spec: string;
+  try {
+    spec = readFileSync(sysfs, "utf8").trim();
+  } catch {
+    return false;
+  }
+
+  const [major, minor] = spec.split(":");
+  if (!major || !minor) return nodeFailure(`invalid ${sysfs}: ${JSON.stringify(spec)}`);
+
+  const made = spawnSync("mknod", [path, "c", major, minor], {
+    encoding: "utf8",
+  });
+  if (made.status !== 0 && !existsSync(path)) {
+    const detail =
+      made.stderr?.trim() || made.error?.message || `mknod exited ${made.status}`;
+    return nodeFailure(`could not create ${path} (c ${spec}): ${detail}`);
+  }
+
+  try {
+    chmodSync(path, 0o660);
+  } catch (error) {
+    serialLog.warn(
+      `could not chmod ${path}: ${error instanceof Error ? error.message : String(error)}`,
+    );
+  }
+  // Ignore carrier detect; otherwise opening can block on a board that does
+  // not assert DSR.
+  spawnSync("stty", ["-F", path, "clocal"], { stdio: "ignore" });
+
+  lastNodeFailure = "";
+  serialLog.info(`${path} ready (c ${spec})`);
+  return true;
 }

@@ -21,7 +21,8 @@ import {
   transcribeRecording,
   type Transcriber,
 } from "../src/worker.ts";
-import { NonEnglishError } from "../src/asr.ts";
+import { AsrPreemptedError, NonEnglishError } from "../src/asr.ts";
+import { BackgroundPreemptedError } from "../src/inference.ts";
 import { ModelsBusyError } from "../src/model-manager.ts";
 import type { AudioChunk, Transcript } from "../src/types.ts";
 
@@ -100,6 +101,15 @@ class Busy implements Transcriber {
   async transcribe(): Promise<Transcript> {
     this.calls += 1;
     throw new ModelsBusyError("a query is using the language model");
+  }
+}
+
+class PreemptedAsr implements Transcriber {
+  calls = 0;
+
+  async transcribe(): Promise<Transcript> {
+    this.calls += 1;
+    throw new AsrPreemptedError();
   }
 }
 
@@ -237,6 +247,48 @@ describe("pipeline", () => {
     expect(() => readFileSync(errorPath(path))).toThrow();
     expect(() => readFileSync(skipPath(path))).toThrow();
     expect(knowledgeBase.get(join(root, "kb"), "20261128-120000-rep01")).toBeNull();
+  });
+
+  test("leaves a preempted ASR job queued and retryable", async () => {
+    const root = tempRoot();
+    const recordings = join(root, "recordings");
+    const path = recording(recordings);
+    writeFileSync(donePath(path), "done\n");
+    const kb = join(root, "kb");
+    const preempted = new PreemptedAsr();
+
+    expect(await transcribePending(kb, recordings, preempted)).toBe(0);
+    expect(() => readFileSync(errorPath(path))).toThrow();
+    expect(() => readFileSync(path)).not.toThrow();
+
+    const fake = new FakeTranscriber();
+    expect(await transcribePending(kb, recordings, fake)).toBe(1);
+    expect(fake.calls).toBe(1);
+  });
+
+  test("leaves preempted background indexing uncommitted and retryable", async () => {
+    const root = tempRoot();
+    const recordings = join(root, "recordings");
+    const path = recording(recordings);
+    writeFileSync(donePath(path), "done\n");
+    const fake = new FakeTranscriber();
+    const kb = join(root, "kb");
+
+    expect(await transcribePending(kb, recordings, fake)).toBe(1);
+    expect(
+      await storePending(kb, recordings, fake, {
+        enrich: async () => {
+          throw new BackgroundPreemptedError();
+        },
+      }),
+    ).toBe(0);
+    expect(knowledgeBase.get(kb, "20261128-120000-rep01")).toBeNull();
+    expect(() => readFileSync(errorPath(path))).toThrow();
+
+    expect(await storePending(kb, recordings, fake)).toBe(1);
+    expect(knowledgeBase.get(kb, "20261128-120000-rep01")?.summary).toBe(
+      "Visa paperwork.",
+    );
   });
 
   test("discards a non-English recording and its markers", async () => {

@@ -84,6 +84,14 @@ export class AsrUnavailableError extends Error {
   }
 }
 
+/** The speech model was stopped on purpose so a query can use the GPU. */
+export class AsrPreemptedError extends Error {
+  constructor(message = "ASR was cancelled for a language-model query") {
+    super(message);
+    this.name = "AsrPreemptedError";
+  }
+}
+
 /**
  * A recording whose speech is not in the required language. The worker discards
  * the recording files rather than admitting it to the archive: nothing failed
@@ -120,6 +128,8 @@ class AsrHost {
   private waiter: (() => void) | null = null;
   /** True once the current host is gone; the next job starts a fresh one. */
   private dead = false;
+  /** True when a query cancelled this host; do not reuse it. */
+  private cancelled = false;
   /** True after shutdown(): no further job may start a host. */
   private stopped = false;
   /** Serializes jobs: the host serves one batch at a time. */
@@ -135,6 +145,7 @@ class AsrHost {
   ) {}
 
   private async ensureStarted(): Promise<void> {
+    if (this.cancelled) throw new AsrPreemptedError();
     if (this.stopped) {
       throw new AsrUnavailableError("ASR host was shut down");
     }
@@ -208,6 +219,7 @@ class AsrHost {
 
   private async nextLine(): Promise<string> {
     for (;;) {
+      if (this.cancelled) throw new AsrPreemptedError();
       const line = this.lines.shift();
       if (line !== undefined) return line;
       if (this.dead) {
@@ -232,6 +244,7 @@ class AsrHost {
 
   private async runJob(files: string[], counts: number[]): Promise<HostLine[]> {
     await this.ensureStarted();
+    if (this.cancelled) throw new AsrPreemptedError();
     const child = this.process;
     if (!child) {
       throw new AsrUnavailableError("ASR host is not running");
@@ -299,6 +312,25 @@ class AsrHost {
     this.lines = [];
     this.waiter?.();
     this.waiter = null;
+  }
+
+  /** Stop immediately so a foreground language-model query can take the GPU. */
+  cancel(): Promise<void> {
+    this.cancelled = true;
+    const child = this.process;
+    this.kill();
+    if (!child) return Promise.resolve();
+    return Promise.race([
+      child.exited.then(
+        () => undefined,
+        () => undefined,
+      ),
+      Bun.sleep(3_000),
+    ]);
+  }
+
+  wasCancelled(): boolean {
+    return this.cancelled;
   }
 
   /** Stop the host. Safe to call when it was never started. */
@@ -421,7 +453,13 @@ export class AsrTranscriber {
     await this.host.shutdown();
   }
 
+  /** Abort an in-flight job and kill the host; the recording stays queued. */
+  cancel(): Promise<void> {
+    return this.host.cancel();
+  }
+
   async transcribe(path: string): Promise<Transcript> {
+    if (this.host.wasCancelled()) throw new AsrPreemptedError();
     if (!existsSync(this.binary)) {
       throw new AsrUnavailableError(`ASR host not found at ${this.binary}`);
     }
@@ -596,5 +634,70 @@ export class AsrTranscriber {
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }
+  }
+}
+
+/* ---------- worker-owned model server client ---------- */
+
+function modelBase(): string {
+  return `http://${config.modelHost}:${config.modelPort}`;
+}
+
+export async function modelServerHealthy(): Promise<boolean> {
+  try {
+    const response = await fetch(`${modelBase()}/health`, {
+      signal: AbortSignal.timeout(1_000),
+    });
+    return response.ok;
+  } catch {
+    return false;
+  }
+}
+
+/** Transcribe through the resident worker instead of starting a second model. */
+export class RemoteTranscriber {
+  async transcribe(path: string): Promise<Transcript> {
+    let response: Response;
+    try {
+      response = await fetch(`${modelBase()}/asr/transcribe`, {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({ path }),
+        signal: AbortSignal.timeout(config.asrTimeoutMs),
+      });
+    } catch (error) {
+      throw new AsrUnavailableError(
+        `${modelBase()}/asr/transcribe: ${
+          error instanceof Error ? error.message : String(error)
+        }`,
+      );
+    }
+
+    if (response.status === 422) {
+      const payload = (await response.json().catch(() => ({}))) as {
+        detected?: unknown;
+      };
+      const detected = Array.isArray(payload.detected)
+        ? payload.detected.filter((code): code is string => typeof code === "string")
+        : [];
+      throw new NonEnglishError(path, detected);
+    }
+    if (response.status === 409) {
+      throw new AsrPreemptedError(
+        (await response.text().catch(() => "")) || "preempted",
+      );
+    }
+    if (response.status === 503) {
+      throw new AsrUnavailableError(
+        (await response.text().catch(() => "")) || "model unavailable",
+      );
+    }
+    if (!response.ok) {
+      throw new Error(
+        `${modelBase()}/asr/transcribe: HTTP ${response.status} ` +
+          (await response.text().catch(() => "")),
+      );
+    }
+    return (await response.json()) as Transcript;
   }
 }

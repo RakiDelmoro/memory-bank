@@ -2,31 +2,38 @@
  * One owner for the GPU.
  *
  * Qwen3-4B (~5.9 GB) and Qwen3-ASR 1.7B (2.19 GB) do not fit on an 8 GB card
- * together. This manager serializes them:
+ * together, so one model is resident at a time and one LLM job runs at a time.
  *
- *   idle -> ASR (while recordings are being transcribed)
- *        -> LLM (summaries, keys, titles, and user queries)
- *        -> idle after a grace period
+ *   Priority 1  user query (foreground, non-preemptible once running)
+ *   Priority 2  background LLM (summaries, keys, titles, index cards)
+ *   Priority 3  ASR backlog (only .done recordings, only while quiet)
+ *   Priority 4  idle LLM warm-up
  *
- * A user query preempts ASR: the in-flight transcription is aborted, its
- * partial output is discarded by the caller, and the recording stays queued.
- * ASR never preempts a query in flight; the worker waits for the query to
- * finish before swapping back.
+ * The LLM is the default resident model. A query aborts background LLM work
+ * and ASR immediately; background LLM yields to queries and never interrupts
+ * ASR. Background work is retryable, so its recordings stay queued.
  */
 
 import { existsSync } from "node:fs";
 import { join } from "node:path";
 
-import { AsrTranscriber, AsrUnavailableError } from "./asr.ts";
+import { AsrPreemptedError, AsrTranscriber, AsrUnavailableError } from "./asr.ts";
 import { config } from "./config.ts";
-import { InferenceUnavailableError } from "./inference.ts";
+import {
+  BackgroundPreemptedError,
+  InferenceUnavailableError,
+  type LlmPriority,
+} from "./inference.ts";
 import { readLines } from "./lines.ts";
 import { logger } from "./log.ts";
 import type { Transcript } from "./types.ts";
 
 const log = logger("models");
 
-/** The GPU is serving a query; ASR must wait rather than swap it out. */
+export type ModelState = "unloaded" | "loading_asr" | "asr" | "loading_llm" | "llm";
+export type LlmReason = LlmPriority | "warm" | "manual";
+
+/** The GPU is serving a query; lower-priority work waits rather than swaps. */
 export class ModelsBusyError extends Error {
   constructor(message: string) {
     super(message);
@@ -115,7 +122,8 @@ class LlamaServer {
       void readLines(child.stderr, (line) => log.debug(`llama: ${line}`));
     }
 
-    const deadline = Date.now() + 300_000;
+    const timeoutS = Math.max(1, Math.round(config.llmLoadTimeoutMs / 1000));
+    const deadline = Date.now() + config.llmLoadTimeoutMs;
     while (Date.now() < deadline) {
       if (this.child !== child) {
         throw new InferenceUnavailableError(
@@ -133,7 +141,7 @@ class LlamaServer {
 
     await this.stop();
     throw new InferenceUnavailableError(
-      "llama-server did not become healthy within 300 s",
+      `llama-server did not become healthy within ${timeoutS} s`,
     );
   }
 
@@ -156,15 +164,23 @@ class LlamaServer {
 export class ModelManager {
   private asr: AsrTranscriber | null = null;
   private llama: LlamaServer | null = null;
-  /** Serializes swaps, not the model work itself. */
-  private lock: Promise<unknown> = Promise.resolve();
-  private activeLlm = 0;
+  /** Serializes model swaps, not the model work itself. */
+  private swapLock: Promise<unknown> = Promise.resolve();
+  /** One LLM request at a time: either a query or one background job. */
+  private workLock: Promise<unknown> = Promise.resolve();
+  private queryPending = 0;
+  private queryActive = 0;
+  private backgroundActive = 0;
+  private backgroundControllers = new Set<AbortController>();
+  private asrStop: Promise<void> = Promise.resolve();
   private activeAsr = 0;
+  private lastQueryAt = 0;
   private lastUse = 0;
-  /** After a failed load, do not spawn llama-server again immediately. */
   private llmRetryAt = 0;
   private stopped = false;
-  private state: "idle" | "asr" | "llm" = "idle";
+  private state: ModelState = "unloaded";
+  private loadingReason: LlmReason | null = null;
+  private preempted: "asr" | "background-llm" | null = null;
   private readonly llamaBinary: string | null;
   private readonly llamaModel: string | null;
 
@@ -181,20 +197,55 @@ export class ModelManager {
     return this.llamaBinary !== null && this.llamaModel !== null;
   }
 
-  health(): Record<string, unknown> {
+  status(): Record<string, unknown> {
     return {
       ok: true,
       state: this.state,
+      resident: this.state === "llm" ? "llm" : this.state === "asr" ? "asr" : "none",
+      loadingReason: this.loadingReason,
+      preempted: this.preempted,
+      queryPending: this.queryPending,
+      queryActive: this.queryActive,
+      backgroundLlmActive: this.backgroundActive,
+      activeLlm: this.queryPending + this.queryActive + this.backgroundActive,
+      activeAsr: this.activeAsr,
       asr: this.asrAvailable(),
       llm: this.llmAvailable(),
-      activeAsr: this.activeAsr,
-      activeLlm: this.activeLlm,
+      llmLoaded: this.state === "llm",
+      asrLoaded: this.state === "asr",
     };
   }
 
-  /** Load the language model, aborting ASR if it is resident. */
-  async ensureLlm(force = false): Promise<void> {
-    await this.serial(async () => {
+  health(): Record<string, unknown> {
+    return this.status();
+  }
+
+  private hasForeground(): boolean {
+    return this.queryPending + this.queryActive > 0;
+  }
+
+  private preemptBackgroundLlm(): void {
+    if (!this.backgroundActive && !this.backgroundControllers.size) return;
+    this.preempted = "background-llm";
+    for (const controller of this.backgroundControllers) controller.abort();
+  }
+
+  private preemptAsr(): void {
+    if (!this.asr && this.state !== "asr") return;
+    this.preempted = "asr";
+    const asr = this.asr;
+    this.asr = null;
+    if (this.state === "asr") this.state = "unloaded";
+    if (asr) {
+      const stopped = asr.cancel();
+      this.asrStop = this.asrStop.then(() => stopped).catch(() => undefined);
+    }
+  }
+
+  /** Load the language model, preempting ASR only for a foreground query. */
+  async ensureLlm(reason: LlmReason = "query"): Promise<void> {
+    if (reason === "query" || reason === "manual") this.preemptAsr();
+    await this.swap(async () => {
       if (this.stopped) {
         throw new InferenceUnavailableError("model manager is shutting down");
       }
@@ -203,15 +254,31 @@ export class ModelManager {
           "llama-server or Qwen3-4B GGUF not found; set REPARTEE_LLAMA_SERVER and REPARTEE_LLM_GGUF",
         );
       }
-      if (!force && Date.now() < this.llmRetryAt) {
+      if (reason !== "query" && reason !== "manual" && Date.now() < this.llmRetryAt) {
         throw new InferenceUnavailableError(
           "language model is backing off after a failed load; retry shortly",
         );
       }
+      if (reason === "background" || reason === "warm") {
+        if (
+          this.hasForeground() ||
+          this.activeAsr > 0 ||
+          this.state === "asr" ||
+          this.state === "loading_asr"
+        ) {
+          throw new ModelsBusyError(
+            "background language-model work is waiting for an idle language model",
+          );
+        }
+      }
       if (this.asr) {
-        log.info("unloading speech model for the language model");
-        await this.asr.close();
-        this.asr = null;
+        // Only query/manual reach here with ASR still present.
+        this.preemptAsr();
+      }
+      await this.asrStop;
+      if (this.state === "llm" && this.llama) {
+        this.lastUse = Date.now();
+        return;
       }
       if (!this.llama) {
         this.llama = new LlamaServer(
@@ -221,52 +288,82 @@ export class ModelManager {
           process.env.REPARTEE_NGL ?? "99",
         );
       }
-      if (this.stopped) {
-        throw new InferenceUnavailableError("model manager is shutting down");
+      this.state = "loading_llm";
+      this.loadingReason = reason;
+      if (reason === "query") {
+        log.info(
+          this.preempted
+            ? "loading language model for query after pausing background work"
+            : "loading language model for query",
+        );
       }
       try {
         await this.llama.start();
       } catch (error) {
-        this.state = "idle";
+        this.state = "unloaded";
+        this.loadingReason = null;
         this.llmRetryAt = Date.now() + 30_000;
         throw error;
       }
       this.llmRetryAt = 0;
       this.state = "llm";
+      this.loadingReason = null;
       this.lastUse = Date.now();
     });
   }
 
   /**
-   * Load the speech model, aborting an idle language model. A query in flight
-   * is never preempted: the caller leaves the recording queued and retries.
+   * Load ASR for a `.done` recording. It never preempts a query or background
+   * LLM work, and it waits out the quiet window after the latest query.
    */
   async ensureAsr(): Promise<AsrTranscriber> {
-    return this.serial(async () => {
+    return this.swap(async () => {
       if (this.stopped) {
         throw new AsrUnavailableError("model manager is shutting down");
       }
-      if (this.activeLlm > 0) {
+      if (this.hasForeground()) {
         throw new ModelsBusyError("a query is using the language model");
+      }
+      if (this.backgroundActive > 0 || this.backgroundControllers.size > 0) {
+        throw new ModelsBusyError("background indexing is using the language model");
+      }
+      if (
+        config.asrQuietSeconds > 0 &&
+        this.lastQueryAt > 0 &&
+        Date.now() - this.lastQueryAt < config.asrQuietSeconds * 1000
+      ) {
+        throw new ModelsBusyError("waiting for the query quiet window");
+      }
+      if (this.state === "loading_llm") {
+        throw new ModelsBusyError("language model is loading");
       }
       if (!this.asrAvailable()) {
         throw new AsrUnavailableError(
           `ASR not ready: need ${config.asrBinary} and ${config.asrModel}`,
         );
       }
+      if (this.state === "asr" && this.asr) {
+        this.lastUse = Date.now();
+        return this.asr;
+      }
+      this.state = "loading_asr";
       if (this.llama) {
         log.info("unloading language model for the speech model");
         await this.llama.stop();
         this.llama = null;
       }
-      if (!this.asr) this.asr = new AsrTranscriber();
+      if (this.hasForeground()) {
+        this.state = "unloaded";
+        throw new ModelsBusyError("a query arrived while switching to the speech model");
+      }
+      this.asr = new AsrTranscriber();
       this.state = "asr";
       this.lastUse = Date.now();
       return this.asr;
     });
   }
 
-  /** Transcribe one recording, ensuring the speech model is resident. */
+  /** Transcribe one recording; cancellation leaves it queued by the caller. */
   async transcribe(path: string): Promise<Transcript> {
     this.activeAsr += 1;
     try {
@@ -281,57 +378,181 @@ export class ModelManager {
     }
   }
 
-  /** Run one LLM request against the resident language model. */
-  async withLlm<T>(work: () => Promise<T>): Promise<T> {
-    this.activeLlm += 1;
+  /**
+   * Run one LLM request. Queries take the work slot first, aborting a running
+   * background job; background jobs never start while a query or ASR works.
+   */
+  async withLlm<T>(
+    priority: LlmPriority,
+    work: (signal: AbortSignal) => Promise<T>,
+  ): Promise<T> {
+    if (this.stopped) {
+      throw new InferenceUnavailableError("model manager is shutting down");
+    }
+    if (priority === "query") {
+      this.queryPending += 1;
+      this.lastQueryAt = Date.now();
+      this.preemptBackgroundLlm();
+      this.preemptAsr();
+      let consumed = false;
+      try {
+        return await this.exclusive(async () => {
+          this.queryPending -= 1;
+          consumed = true;
+          this.queryActive += 1;
+          try {
+            await this.ensureLlm("query");
+            this.preempted = null;
+            return await work(new AbortController().signal);
+          } finally {
+            this.queryActive -= 1;
+            this.lastUse = Date.now();
+            this.lastQueryAt = Date.now();
+            if (!this.hasForeground()) this.preempted = null;
+          }
+        });
+      } finally {
+        if (!consumed) this.queryPending = Math.max(0, this.queryPending - 1);
+      }
+    }
+
+    if (
+      this.hasForeground() ||
+      this.backgroundActive > 0 ||
+      this.backgroundControllers.size > 0 ||
+      this.activeAsr > 0 ||
+      this.state === "asr" ||
+      this.state === "loading_asr"
+    ) {
+      throw new ModelsBusyError(
+        "background language-model work is waiting for an idle language model",
+      );
+    }
+
+    const controller = new AbortController();
+    this.backgroundControllers.add(controller);
     try {
-      await this.ensureLlm();
-      return await work();
+      return await this.exclusive(async () => {
+        if (
+          controller.signal.aborted ||
+          this.hasForeground() ||
+          this.activeAsr > 0 ||
+          this.state === "asr" ||
+          this.state === "loading_asr"
+        ) {
+          throw new BackgroundPreemptedError(
+            this.hasForeground()
+              ? "a query took priority over background indexing"
+              : "speech transcription is using the GPU",
+          );
+        }
+        this.backgroundActive += 1;
+        try {
+          await this.ensureLlm("background");
+          if (controller.signal.aborted || this.hasForeground()) {
+            throw new BackgroundPreemptedError(
+              "a query took priority over background indexing",
+            );
+          }
+          try {
+            return await work(controller.signal);
+          } catch (error) {
+            if (controller.signal.aborted) {
+              throw new BackgroundPreemptedError(
+                "a query took priority over background indexing",
+              );
+            }
+            throw error;
+          }
+        } finally {
+          this.backgroundActive -= 1;
+          this.lastUse = Date.now();
+        }
+      });
     } finally {
-      this.activeLlm -= 1;
-      this.lastUse = Date.now();
+      this.backgroundControllers.delete(controller);
     }
   }
 
-  /** Free both models. An explicit unload forces it; idle unload does not. */
-  async release(force = false): Promise<void> {
-    await this.serial(async () => {
-      if (!force && (this.activeLlm > 0 || this.activeAsr > 0)) return;
-      if (this.asr) {
-        await this.asr.close();
-        this.asr = null;
-      }
-      if (this.llama) {
-        await this.llama.stop();
-        this.llama = null;
-      }
-      this.state = "idle";
-    });
-  }
-
-  /** Unload after the configured grace period with no work and no queries. */
-  async idle(): Promise<void> {
-    if (this.activeLlm > 0 || this.activeAsr > 0 || this.state === "idle") {
+  /** Warm the LLM while idle; never interrupt a query, background LLM, or ASR. */
+  async warmLlm(): Promise<void> {
+    if (!config.preloadLlm || this.stopped) return;
+    if (
+      this.hasForeground() ||
+      this.backgroundActive > 0 ||
+      this.backgroundControllers.size > 0 ||
+      this.activeAsr > 0 ||
+      this.state === "asr" ||
+      this.state === "loading_asr" ||
+      this.state === "loading_llm" ||
+      this.state === "llm"
+    ) {
       return;
     }
-    if (Date.now() - this.lastUse < config.modelIdleSeconds * 1000) return;
-    await this.release();
+    try {
+      await this.ensureLlm("warm");
+    } catch (error) {
+      log.debug(
+        `idle warm skipped: ${error instanceof Error ? error.message : String(error)}`,
+      );
+    }
+  }
+
+  /** Free both models. An explicit unload forces it; idle never unloads. */
+  async release(force = false): Promise<void> {
+    await this.swap(async () => {
+      if (!force && (this.queryActive > 0 || this.backgroundActive > 0 || this.activeAsr > 0)) {
+        return;
+      }
+      for (const controller of this.backgroundControllers) controller.abort();
+      this.backgroundControllers.clear();
+      if (this.asr) {
+        const asr = this.asr;
+        this.asr = null;
+        const stopped = asr.cancel();
+        this.asrStop = this.asrStop.then(() => stopped).catch(() => undefined);
+      }
+      await this.asrStop;
+      if (this.llama) {
+        const llama = this.llama;
+        this.llama = null;
+        await llama.stop();
+      }
+      this.state = "unloaded";
+      this.loadingReason = null;
+    });
   }
 
   async shutdown(): Promise<void> {
     this.stopped = true;
+    for (const controller of this.backgroundControllers) controller.abort();
+    this.backgroundControllers.clear();
     const asr = this.asr;
     this.asr = null;
-    if (asr) await asr.close();
+    if (asr) {
+      const stopped = asr.cancel();
+      this.asrStop = this.asrStop.then(() => stopped).catch(() => undefined);
+    }
+    await this.asrStop;
     const llama = this.llama;
     this.llama = null;
     if (llama) await llama.stop();
-    this.state = "idle";
+    this.state = "unloaded";
+    this.loadingReason = null;
   }
 
-  private serial<T>(work: () => Promise<T>): Promise<T> {
-    const run = this.lock.then(work);
-    this.lock = run.then(
+  private swap<T>(work: () => Promise<T>): Promise<T> {
+    const run = this.swapLock.then(work);
+    this.swapLock = run.then(
+      () => undefined,
+      () => undefined,
+    );
+    return run;
+  }
+
+  private exclusive<T>(work: () => Promise<T>): Promise<T> {
+    const run = this.workLock.then(work);
+    this.workLock = run.then(
       () => undefined,
       () => undefined,
     );

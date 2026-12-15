@@ -68,8 +68,14 @@ export const config = {
   modelPort: MODEL_PORT,
   /** Where the worker runs its own llama-server. */
   llamaPort: LLAMA_PORT,
-  /** Seconds to keep the current model resident after the last use. */
-  modelIdleSeconds: numberEnv("REPARTEE_MODEL_IDLE_SECONDS", 120),
+  /** Warm the language model while idle so the next query answers immediately. */
+  preloadLlm: boolEnv("REPARTEE_PRELOAD_LLM", true),
+  /** How long llama-server may take to load before a query gives up. */
+  llmLoadTimeoutMs: numberEnv("REPARTEE_LLM_LOAD_TIMEOUT_MS", 300_000),
+  /** End-to-end budget for one foreground query request, including model load. */
+  queryTimeoutMs: numberEnv("REPARTEE_QUERY_TIMEOUT_MS", 480_000),
+  /** Wait this long after the last query before swapping the LLM out for ASR. */
+  asrQuietSeconds: numberEnv("REPARTEE_ASR_QUIET_SECONDS", 30),
   /** transcribe.cpp build tree; the resident host binary is built from it. */
   asrBinary: residentAsrBinary(
     env("REPARTEE_ASR_BINARY", DEFAULT_ASR_BINARY),
