@@ -29,8 +29,9 @@ const log = logger("metadata");
 const MAX_KEYS = 10;
 const MAX_KEY_LENGTH = 48;
 const MAX_ENTITY_LENGTH = 80;
-const MAX_ITEMS = 30;
-const MAX_TOKENS = 1_000;
+const MAX_ITEMS = 16;
+const MAP_MAX_TOKENS = 1_600;
+const REDUCE_MAX_TOKENS = 1_200;
 
 export interface NoteMetadata {
   summary: string;
@@ -73,7 +74,8 @@ const MAP_PROMPT =
   "- fact: concrete fact useful for a whole-recording summary.\n" +
   "Do not invent terms, numbers, names, or connections. Do not output " +
   "generic words like meeting, conversation, discussion, or work as keys. " +
-  "Never output instruction words.";
+  "Never output instruction words. Return at most 16 high-value items; " +
+  "omit padding and duplicate tags.";
 
 const REDUCE_PROMPT =
   "Write the final metadata for one recorded conversation using ONLY the " +
@@ -360,6 +362,65 @@ function validateChunkSummary(value: unknown, chunkText: string): string {
   return text;
 }
 
+function splitChunkText(text: string): [string, string] | null {
+  if (text.length < 900) return null;
+  const middle = Math.floor(text.length / 2);
+  const before = text.lastIndexOf(". ", middle);
+  const after = text.indexOf(". ", middle);
+  const cut =
+    before > text.length * 0.25
+      ? before + 1
+      : after >= 0 && after < text.length * 0.75
+        ? after + 1
+        : middle;
+  const left = text.slice(0, cut).trim();
+  const right = text.slice(cut).trim();
+  return left && right ? [left, right] : null;
+}
+
+async function mapChunk(
+  client: InferenceClient,
+  chunkText: string,
+  chunkIndex: number,
+  totalChunks: number,
+  depth = 0,
+): Promise<{ items: ValidatedItem[]; summaries: string[] }> {
+  const candidates = localCandidates(chunkText, 30);
+  const messages = [
+    { role: "system", content: MAP_PROMPT },
+    {
+      role: "user",
+      content:
+        `Conversation chunk ${chunkIndex + 1}/${totalChunks}.\n` +
+        `Local candidates: ${candidates.join(", ") || "(none)"}\n\n` +
+        `Transcript chunk:\n${chunkText}`,
+    },
+  ];
+  try {
+    const reply = await client.askJson<RawMap>(
+      messages,
+      MAP_MAX_TOKENS,
+      MAP_SCHEMA,
+    );
+    const items = validateItems(reply.items, chunkIndex, chunkText);
+    const summary = validateChunkSummary(reply.chunkSummary, chunkText);
+    return { items, summaries: summary ? [summary] : [] };
+  } catch (error) {
+    if (isPreemption(error)) throw error;
+    const halves = depth < 2 ? splitChunkText(chunkText) : null;
+    if (!halves) throw error;
+    log.warn(
+      `chunk ${chunkIndex + 1} extraction failed (${error instanceof Error ? error.message : String(error)}); retrying as two halves`,
+    );
+    const left = await mapChunk(client, halves[0], chunkIndex, totalChunks, depth + 1);
+    const right = await mapChunk(client, halves[1], chunkIndex, totalChunks, depth + 1);
+    return {
+      items: [...left.items, ...right.items],
+      summaries: [...left.summaries, ...right.summaries],
+    };
+  }
+}
+
 function deterministicFallbackKeys(transcript: string): string[] {
   const candidates = localCandidates(transcript, 80);
   const cleaned = candidates
@@ -441,9 +502,22 @@ function selectEntities(items: ValidatedItem[], transcript: string): string[] {
     .map((item) => cleanEntity(item.value))
     .filter((value): value is string => value !== null);
   const selected = dedupeValues(fromModel).slice(0, 8);
+
+  // Exact numbers/units are retrieval anchors even if the model omitted them.
+  for (const candidate of localCandidates(transcript, 100)) {
+    if (!/\d/.test(candidate)) continue;
+    const entity = cleanEntity(candidate);
+    if (!entity || !valueGroundedInQuote(entity, transcript)) continue;
+    if (selected.some((existing) => normalizeMatch(existing) === normalizeMatch(entity))) {
+      continue;
+    }
+    selected.push(entity);
+    if (selected.length >= 8) break;
+  }
+
   if (selected.length < 3) {
-    for (const candidate of localCandidates(transcript, 60)) {
-      if (!/\d/.test(candidate) && !/[A-Z]/.test(candidate[0] ?? "")) continue;
+    for (const candidate of localCandidates(transcript, 100)) {
+      if (!/[A-Z]/.test(candidate[0] ?? "")) continue;
       const entity = cleanEntity(candidate);
       if (!entity || !valueGroundedInQuote(entity, transcript)) continue;
       if (selected.some((existing) => normalizeMatch(existing) === normalizeMatch(entity))) {
@@ -553,7 +627,7 @@ async function reduceNote(
       { role: "system", content: REDUCE_PROMPT },
       { role: "user", content: user },
     ],
-    MAX_TOKENS,
+    REDUCE_MAX_TOKENS,
     REDUCE_SCHEMA,
   );
   let result = validateReduced(reply, transcript, evidence);
@@ -568,7 +642,7 @@ async function reduceNote(
           { role: "system", content: REPAIR_PROMPT },
           { role: "user", content: `Unsupported numbers: ${violations.join(", ")}\n\n${user}` },
         ],
-        MAX_TOKENS,
+        REDUCE_MAX_TOKENS,
         REDUCE_SCHEMA,
       );
       result = validateReduced(reply, transcript, evidence);
@@ -678,22 +752,9 @@ export async function extractNoteMetadata(
   const items: ValidatedItem[] = [];
   const chunkSummaries: string[] = [];
   for (const chunk of chunks) {
-    const candidates = localCandidates(chunk.text, 30);
-    const messages = [
-      { role: "system", content: MAP_PROMPT },
-      {
-        role: "user",
-        content:
-          `Conversation chunk ${chunk.index + 1}/${chunks.length} ` +
-          `(chars ${chunk.start}-${chunk.end}).\n` +
-          `Local candidates: ${candidates.join(", ") || "(none)"}\n\n` +
-          `Transcript chunk:\n${chunk.text}`,
-      },
-    ];
-    const reply = await client.askJson<RawMap>(messages, MAX_TOKENS, MAP_SCHEMA);
-    items.push(...validateItems(reply.items, chunk.index, chunk.text));
-    const summary = validateChunkSummary(reply.chunkSummary, chunk.text);
-    if (summary) chunkSummaries.push(summary);
+    const mapped = await mapChunk(client, chunk.text, chunk.index, chunks.length);
+    items.push(...mapped.items);
+    chunkSummaries.push(...mapped.summaries);
   }
 
   const keys = selectKeys(items, text);

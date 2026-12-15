@@ -201,7 +201,15 @@ console.log(
       `${average(rows.map((r) => r.new.keyCoverage)).toFixed(2)} ` +
       `${average(rows.map((r) => r.new.numberRecall)).toFixed(2)} ` +
       `${average(rows.map((r) => r.new.summaryViolations)).toFixed(1)} | ` +
-      `${average(rows.flatMap((r) => (r.goldKeyF1 === null ? [] : [r.goldKeyF1]))).toFixed(2)}`,
+      `${
+        rows.some((row) => row.goldKeyF1 !== null)
+          ? average(
+              rows.flatMap((row) =>
+                row.goldKeyF1 === null ? [] : [row.goldKeyF1],
+              ),
+            ).toFixed(2)
+          : "-"
+      }`,
   ].join("\n"),
 );
 
