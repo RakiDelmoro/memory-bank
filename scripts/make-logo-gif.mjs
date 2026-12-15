@@ -22,8 +22,11 @@ mkdirSync(FRAME_DIR, { recursive: true });
 const svg = readFileSync(join(ROOT, "assets", "logo.svg"), "utf8");
 const animation = `
   html, body { margin: 0; width: 100%; height: 100%; overflow: hidden; background: transparent; }
-  svg { display: block; width: 480px; height: 480px; overflow: visible; animation: mascot-float 4s ease-in-out infinite; }
+  svg { display: block; width: 640px; height: 640px; overflow: visible; animation: mascot-float 4s ease-in-out infinite; }
   .brain-dendrite { animation: dendrite-flow 4s linear infinite; }
+  .brain-cortex-fold { animation: sulcus-shimmer 4s ease-in-out infinite; animation-delay: -2s; }
+  .brain-cortex-fold-fine { animation: sulcus-shimmer 4s ease-in-out infinite; animation-delay: -1s; }
+  .synapse { transform-box: fill-box; transform-origin: center; animation: synapse-pulse 2s ease-in-out infinite; }
   .neuron { transform-box: fill-box; transform-origin: center; animation: neuron-pulse 2s ease-in-out infinite; }
   .neuron.d1 { animation-delay: -0.1s; }
   .neuron.d2 { animation-delay: -0.45s; }
@@ -34,12 +37,14 @@ const animation = `
   @keyframes mascot-float { 0%, 100% { transform: translateY(0); } 50% { transform: translateY(-2.5px); } }
   @keyframes neuron-pulse { 0%, 100% { opacity: .35; transform: scale(.8); } 50% { opacity: 1; transform: scale(1.25); } }
   @keyframes dendrite-flow { from { stroke-dashoffset: 0; } to { stroke-dashoffset: -24; } }
+  @keyframes sulcus-shimmer { 0%, 100% { opacity: .5; } 50% { opacity: .8; } }
+  @keyframes synapse-pulse { 0%, 100% { opacity: .2; transform: scale(.8); } 50% { opacity: .7; transform: scale(1.15); } }
 `;
 const html = `<!doctype html><html><head><style>${animation}</style></head><body>${svg}</body></html>`;
 
 const browser = await chromium.launch({ headless: true });
 const context = await browser.newContext({
-  viewport: { width: 480, height: 480 },
+  viewport: { width: 640, height: 640 },
   deviceScaleFactor: 1,
   reducedMotion: "no-preference",
 });
@@ -48,11 +53,19 @@ await page.setContent(html, { waitUntil: "load" });
 await page.waitForTimeout(100);
 
 for (let index = 0; index < FRAMES; index += 1) {
+  await page.evaluate((ms) => {
+    for (const animation of document.getAnimations()) {
+      animation.pause();
+      animation.currentTime = ms;
+    }
+  }, index * FRAME_DELAY_MS);
+  await page.evaluate(
+    () => new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(resolve))),
+  );
   await page.screenshot({
     path: join(FRAME_DIR, `frame-${String(index).padStart(3, "0")}.png`),
     omitBackground: true,
   });
-  await page.waitForTimeout(FRAME_DELAY_MS);
 }
 await browser.close();
 
