@@ -1,28 +1,21 @@
 <svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" width="160" height="160" role="img" aria-label="Memory Bank brain logo">
-  <defs>
-    <radialGradient id="cortex" cx="44%" cy="36%" r="64%">
-      <stop offset="0" stop-color="#1a3a5e"/>
-      <stop offset=".55" stop-color="#0a1828"/>
-      <stop offset="1" stop-color="#050b13"/>
-    </radialGradient>
-  </defs>
   <style>
-    .brain-lobe{fill:url(#cortex);stroke:#55e7ff;stroke-width:1.8;stroke-linejoin:round}
-    .brain-rim{fill:none;stroke:#55e7ff;stroke-width:.9;stroke-linecap:round;opacity:.5}
-    .brain-cortical-ribbon{fill:none;stroke:#55e7ff;stroke-width:.6;stroke-linecap:round;stroke-linejoin:round;opacity:.34}
-    .brain-cortex-fold{fill:none;stroke:#55e7ff;stroke-width:.65;stroke-linecap:round;opacity:.62}
-    .brain-cortex-fold-fine{fill:none;stroke:#55e7ff;stroke-width:.4;stroke-linecap:round;opacity:.35}
-    .brain-split{fill:none;stroke:#55e7ff;stroke-width:1.05;stroke-linecap:round;opacity:.85}
+    .brain-lobe{fill:#080d16;stroke:#5fe6ff;stroke-width:1.8;stroke-linejoin:round}
+    .brain-rim{fill:none;stroke:#5fe6ff;stroke-width:.9;stroke-linecap:round;opacity:.5}
+    .brain-cortical-ribbon{fill:none;stroke:#5fe6ff;stroke-width:.6;stroke-linecap:round;stroke-linejoin:round;opacity:.34}
+    .brain-cortex-fold{fill:none;stroke:#5fe6ff;stroke-width:.65;stroke-linecap:round;opacity:.62}
+    .brain-cortex-fold-fine{fill:none;stroke:#5fe6ff;stroke-width:.4;stroke-linecap:round;opacity:.35}
+    .brain-split{fill:none;stroke:#5fe6ff;stroke-width:1.05;stroke-linecap:round;opacity:.85}
     .brain-gyri path{fill:none;stroke:#a78bfa;stroke-width:.8;stroke-linecap:round;opacity:.7}
     .brain-stem{fill:#0b1828;stroke:#a78bfa;stroke-width:1;stroke-linejoin:round}
-    .brain-stem-line{fill:none;stroke:#55e7ff;stroke-width:.5;stroke-linecap:round;opacity:.5}
+    .brain-stem-line{fill:none;stroke:#5fe6ff;stroke-width:.5;stroke-linecap:round;opacity:.5}
     .brain-stem-groove{fill:none;stroke:#a78bfa;stroke-width:.45;stroke-linecap:round;opacity:.5}
-    .cerebellum{fill:#0b1828;stroke:#55e7ff;stroke-width:.9;stroke-linejoin:round;opacity:.9}
+    .cerebellum{fill:#0b1828;stroke:#5fe6ff;stroke-width:.9;stroke-linejoin:round;opacity:.9}
     .cerebellum-folia{fill:none;stroke:#a78bfa;stroke-width:.45;stroke-linecap:round;opacity:.6}
-    .cerebellum-vermis{fill:none;stroke:#55e7ff;stroke-width:.45;stroke-linecap:round;opacity:.45}
-    .brain-dendrite{fill:none;stroke:#55e7ff;stroke-width:.5;stroke-dasharray:1 3;opacity:.55}
-    .synapse{fill:none;stroke:#55e7ff;stroke-width:.35;opacity:.55}
-    .neuron.amber{fill:#ffd166}.neuron.cyan{fill:#55e7ff}.neuron.violet{fill:#a78bfa}
+    .cerebellum-vermis{fill:none;stroke:#5fe6ff;stroke-width:.45;stroke-linecap:round;opacity:.45}
+    .brain-dendrite{fill:none;stroke:#5fe6ff;stroke-width:.6;stroke-dasharray:1 3;opacity:.32}
+    .synapse{fill:none;stroke:#5fe6ff;stroke-width:.35;opacity:.55}
+    .neuron.amber{fill:#f2c46d}.neuron.cyan{fill:#5fe6ff}.neuron.violet{fill:#a78bfa}
   </style>
 
   <!-- folded cortex silhouette: frontal, temporal, and occipital gyri -->
