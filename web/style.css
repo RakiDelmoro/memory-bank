@@ -735,7 +735,6 @@ button {
   width: 100%;
   height: 100%;
   overflow: visible;
-  translate: -1.3px 3.1px;
   animation: mascot-float 3.8s ease-in-out infinite;
 }
 
@@ -744,6 +743,40 @@ button {
   stroke: var(--cyan);
   stroke-width: 1.8;
   stroke-linejoin: round;
+}
+
+.brain-rim,
+.brain-cortical-ribbon,
+.brain-cortex-fold,
+.brain-cortex-fold-fine {
+  fill: none;
+  stroke: var(--cyan);
+  stroke-linecap: round;
+}
+
+.brain-rim {
+  stroke-width: 0.9;
+  opacity: 0.5;
+}
+
+.brain-cortical-ribbon {
+  stroke-width: 0.6;
+  stroke-linejoin: round;
+  opacity: 0.34;
+}
+
+.brain-cortex-fold {
+  stroke-width: 0.65;
+  opacity: 0.62;
+  animation: sulcus-shimmer 4s ease-in-out infinite;
+  animation-delay: -2s;
+}
+
+.brain-cortex-fold-fine {
+  stroke-width: 0.4;
+  opacity: 0.35;
+  animation: sulcus-shimmer 4s ease-in-out infinite;
+  animation-delay: -1s;
 }
 
 .brain-dendrite {
@@ -755,25 +788,58 @@ button {
 }
 
 .brain-split {
-  translate: 1.7px -2.3px;
   fill: none;
   stroke: var(--cyan);
-  stroke-width: 1.2;
+  stroke-width: 1.05;
   stroke-linecap: round;
-  opacity: 0.55;
+  opacity: 0.85;
 }
 
 .brain-stem {
-  translate: 1.7px -3px;
-  fill: none;
+  fill: rgba(11, 24, 40, 0.95);
   stroke: var(--violet);
-  stroke-width: 1.2;
-  stroke-linecap: round;
-  opacity: 0.7;
+  stroke-width: 1;
+  stroke-linejoin: round;
 }
 
-.brain-gyri {
-  translate: 1.7px -7.6px;
+.brain-stem-line {
+  fill: none;
+  stroke: var(--cyan);
+  stroke-width: 0.5;
+  stroke-linecap: round;
+  opacity: 0.5;
+}
+
+.brain-stem-groove {
+  fill: none;
+  stroke: var(--violet);
+  stroke-width: 0.45;
+  stroke-linecap: round;
+  opacity: 0.5;
+}
+
+.cerebellum {
+  fill: rgba(11, 24, 40, 0.95);
+  stroke: var(--cyan);
+  stroke-width: 0.9;
+  stroke-linejoin: round;
+  opacity: 0.9;
+}
+
+.cerebellum-folia {
+  fill: none;
+  stroke: var(--violet);
+  stroke-width: 0.45;
+  stroke-linecap: round;
+  opacity: 0.6;
+}
+
+.cerebellum-vermis {
+  fill: none;
+  stroke: var(--cyan);
+  stroke-width: 0.45;
+  stroke-linecap: round;
+  opacity: 0.45;
 }
 
 .brain-gyri path {
@@ -781,11 +847,17 @@ button {
   stroke: var(--violet);
   stroke-width: 0.8;
   stroke-linecap: round;
-  opacity: 0.55;
+  opacity: 0.7;
 }
 
-.brain-network {
-  translate: 1.7px -3.3px;
+.synapse {
+  fill: none;
+  stroke: var(--cyan);
+  stroke-width: 0.35;
+  opacity: 0.55;
+  transform-box: fill-box;
+  transform-origin: center;
+  animation: synapse-pulse 2s ease-in-out infinite;
 }
 
 .neuron {
@@ -1249,6 +1321,28 @@ button {
   }
 }
 
+@keyframes sulcus-shimmer {
+  0%,
+  100% {
+    opacity: 0.5;
+  }
+  50% {
+    opacity: 0.8;
+  }
+}
+
+@keyframes synapse-pulse {
+  0%,
+  100% {
+    opacity: 0.2;
+    transform: scale(0.8);
+  }
+  50% {
+    opacity: 0.7;
+    transform: scale(1.15);
+  }
+}
+
 @keyframes@keyframes ask-pulse {
   0%,
   100% {
@@ -1340,6 +1434,9 @@ button {
 
   .mascot-svg,
   .brain-dendrite,
+  .brain-cortex-fold,
+  .brain-cortex-fold-fine,
+  .synapse,
   .neuron,
   .ask-thinking .dot {
     animation: none;
