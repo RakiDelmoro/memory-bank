@@ -115,6 +115,7 @@ A normal start includes:
 | `bun run dev:no-capture` | Start worker and web UI without the receiver |
 | `bun run process <wav>` | Transcribe and index one recording |
 | `bun run process <wav> --asr-only` | Transcribe only |
+| `bun run reindex` | Rebuild metadata for existing notes from stored transcripts |
 | `bun run check` | Typecheck and run the test suite |
 | `bun run tree` / `show` | Inspect the knowledge-base tree |
 

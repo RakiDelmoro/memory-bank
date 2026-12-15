@@ -17,6 +17,7 @@ import { runSerial } from "./receiver.ts";
 import { askTree } from "./tree.ts";
 import { LlmNavigator } from "./tree-llm.ts";
 import { createMetadataExtractor } from "./metadata.ts";
+import { reindexNotes } from "./reindex.ts";
 import { startServer, SearchService } from "./api.ts";
 import {
   errorPath,
@@ -105,6 +106,47 @@ async function worker(args: string[]): Promise<void> {
   }
 }
 
+async function reindex(args: string[]): Promise<void> {
+  const parsed = valuesOf(args, {
+    "knowledge-base": { type: "string" },
+    limit: { type: "string" },
+    "dry-run": { type: "boolean" },
+    "no-backup": { type: "boolean" },
+    json: { type: "boolean" },
+  });
+  const root = resolve(
+    text(parsed.values["knowledge-base"], config.knowledgeBaseDir),
+  );
+  if (!(await modelServerHealthy())) {
+    throw new Error("the worker owns the models; start `bun run dev` first");
+  }
+  const inference = new InferenceClient({ priority: "background" });
+  const limit = parsed.values.limit
+    ? numberValue(parsed.values.limit, 0)
+    : undefined;
+  const result = await reindexNotes({
+    root,
+    extractor: createMetadataExtractor(root, inference),
+    limit,
+    dryRun: flag(parsed.values["dry-run"]),
+    backup: !flag(parsed.values["no-backup"]),
+    onProgress: (id, index, total) =>
+      console.error(`[reindex ${index}/${total}] ${id}`),
+  });
+  if (flag(parsed.values.json)) {
+    print(result);
+  } else {
+    console.log(
+      `reindexed ${result.processed}/${result.total}: ${result.updated} updated, ` +
+        `${result.unchanged} unchanged, ${result.failed.length} failed` +
+        (result.paused ? " (paused)" : ""),
+    );
+    if (result.backup) console.log(`backup: ${result.backup}`);
+    if (result.failed.length) console.log(`failed: ${result.failed.join(", ")}`);
+  }
+  if (result.failed.length || result.paused) process.exitCode = 1;
+}
+
 async function serve(args: string[]): Promise<void> {
   const parsed = valuesOf(args, {
     "knowledge-base": { type: "string" },
@@ -179,6 +221,7 @@ async function main(): Promise<void> {
         "                   --asr-only   stop after the transcript",
         "                   --json       print the transcript JSON with --asr-only",
         "  tree <query>     query the knowledge-base tree",
+        "  reindex          rebuild note metadata from stored transcripts",
         "  show [id]        list recent conversations, or print one",
       ].join("\n"),
     );
@@ -189,6 +232,7 @@ async function main(): Promise<void> {
   if (command === "worker") return worker(rest);
   if (command === "serve") return serve(rest);
   if (command === "tree") return treeCommand(rest);
+  if (command === "reindex") return reindex(rest);
 
   if (command === "show") {
     const parsed = valuesOf(rest, {
