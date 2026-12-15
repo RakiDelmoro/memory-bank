@@ -12,6 +12,7 @@ import {
   InferenceUnavailableError,
 } from "./inference.ts";
 import { ModelsBusyError } from "./model-manager.ts";
+import type { MetadataExtractor, NoteMetadata } from "./metadata.ts";
 import * as knowledgeBase from "./knowledge-base.ts";
 import * as transcripts from "./transcripts.ts";
 import { logger } from "./log.ts";
@@ -169,7 +170,49 @@ export type EnrichEntry = (
 export interface IndexOptions {
   force?: boolean;
   summaryEnabled?: boolean;
+  /** Legacy hook used by tests/tools that enrich after summary. */
   enrich?: EnrichEntry;
+  /** Grounded extraction pipeline for the production worker. */
+  metadata?: MetadataExtractor;
+}
+
+function entryFromMetadata(
+  stored: StoredTranscript,
+  metadata: NoteMetadata,
+): Entry {
+  const text = stored.transcript.text.trim();
+  const wordCount = text.split(/\s+/).filter(Boolean).length;
+  const summary = metadata.summary.trim();
+  const start = stored.startedAt;
+  return {
+    id: stored.id,
+    device: stored.device,
+    startedAt: start,
+    endedAt: start ? endedAt(start, stored.transcript.durationS) : null,
+    durationS: stored.transcript.durationS,
+    language: stored.transcript.language,
+    model: stored.transcript.model,
+    audio: stored.audio,
+    audioBytes: stored.audioBytes,
+    status:
+      wordCount < MIN_TRANSCRIPT_WORDS
+        ? "short"
+        : stored.transcript.gaps?.length
+          ? "partial"
+          : summary
+            ? "summarized"
+            : "transcribed",
+    createdAt: new Date().toISOString().slice(0, 19),
+    summary,
+    transcript: text,
+    title: metadata.title,
+    gist: metadata.gist,
+    topics: metadata.topics,
+    entities: metadata.entities,
+    decisions: metadata.decisions,
+    questions: metadata.questions,
+    keys: metadata.keys,
+  };
 }
 
 /**
@@ -248,8 +291,17 @@ export async function indexTranscript(
     return row;
   }
 
-  const draft = await draftEntry(stored, summarizer, options);
-  const entry = options.enrich ? await options.enrich(draft, stored) : draft;
+  const draft = options.metadata
+    ? entryFromMetadata(
+        stored,
+        await options.metadata.extract(stored.transcript.text.trim(), {
+          summaryEnabled: options.summaryEnabled,
+        }),
+      )
+    : await draftEntry(stored, summarizer, options);
+  const entry = !options.metadata && options.enrich
+    ? await options.enrich(draft, stored)
+    : draft;
   const written = knowledgeBase.write(root, entry, force);
   log.info(`${sessionId}: ${entry.status}, wrote ${written}`);
   const row = knowledgeBase.get(root, sessionId);
@@ -360,7 +412,7 @@ export async function storePending(
   root: string,
   recordings: string,
   summarizer: Summarizer,
-  options: { enrich?: EnrichEntry } = {},
+  options: { enrich?: EnrichEntry; metadata?: MetadataExtractor } = {},
 ): Promise<number> {
   let processed = 0;
   for (const path of recordingFiles(recordings)) {
@@ -372,7 +424,10 @@ export async function storePending(
     if (!transcriptPath) continue;
     try {
       const stored = transcripts.read(transcriptPath);
-      await indexTranscript(stored, summarizer, root, { enrich: options.enrich });
+      await indexTranscript(stored, summarizer, root, {
+        enrich: options.enrich,
+        metadata: options.metadata,
+      });
       try {
         unlinkSync(errorPath(path));
       } catch {
@@ -419,6 +474,7 @@ export async function runWorker(options: {
   summarizer: Summarizer;
   once?: boolean;
   enrich?: EnrichEntry;
+  metadata?: MetadataExtractor;
   /** Warm the language model when there is no pending work. */
   warm?: () => Promise<void>;
 }): Promise<void> {
@@ -430,7 +486,7 @@ export async function runWorker(options: {
       options.root,
       options.recordings,
       options.summarizer,
-      { enrich: options.enrich },
+      { enrich: options.enrich, metadata: options.metadata },
     );
     const transcribed =
       stored > 0

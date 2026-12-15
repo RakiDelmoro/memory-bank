@@ -1,9 +1,21 @@
 /**
- * LLM-derived metadata for a conversation note: index card, search keys, and
- * title. All three are staged before the Markdown note is written, and a
- * preemption propagates instead of falling back to degraded metadata.
+ * Grounded metadata extraction for a conversation note.
+ *
+ * The transcript is chunked, each chunk is read once with a strict JSON schema
+ * that requires verbatim quotes, every quote/number is checked locally, and a
+ * compact reduce pass writes the final summary/index card from validated
+ * evidence. Keys come from the main conversation terms; exact numbers and
+ * names live in entities so they remain retrievable without flooding the graph.
  */
 
+import {
+  chunkTranscript,
+  localCandidates,
+  quoteExists,
+  statementSupported,
+  ungroundedNumbers,
+  valueGroundedInQuote,
+} from "./grounding.ts";
 import {
   InferenceClient,
   isPreemption,
@@ -11,97 +23,154 @@ import {
 } from "./inference.ts";
 import * as knowledgeBase from "./knowledge-base.ts";
 import { logger } from "./log.ts";
-import type { Entry } from "./types.ts";
 
-const log = logger("index-card");
+const log = logger("metadata");
 
-const CHUNK_CHARS = 12_000;
-const MAX_TOKENS = 1_200;
-const CHUNK_TOKENS = 512;
+const MAX_KEYS = 10;
+const MAX_KEY_LENGTH = 48;
+const MAX_ENTITY_LENGTH = 80;
+const MAX_ITEMS = 30;
+const MAX_TOKENS = 1_000;
 
-const PART_PROMPT =
-  "Read this part of a recorded conversation. Extract only concrete index " +
-  "facts. Use the speakers' own wording. Do not summarize, speculate, or add " +
-  "facts. Return JSON with topics (3-5 short labels), entities (3-8 concrete " +
-  "parts, materials, products, places, numbers, or names), decisions (0-3 " +
-  "one-line decisions), and questions (0-3 unresolved questions).";
-
-const INDEX_PROMPT =
-  "Build the index card for one recorded conversation. The whole-recording " +
-  "summary and per-part notes cover the beginning, middle, and end. Return:\n" +
-  "- titles: three candidate titles, at most 8 words each. A plain noun " +
-  "phrase naming the specific subject: the material, part, place, product, " +
-  "or decision. Use the conversation's own wording. Include at least one " +
-  "concrete noun, name, number, or decision. Prefer specific over generic. " +
-  "No quotes, no final period, and never the words conversation, discussion, " +
-  "meeting, or chat. If the recording covers several topics, title the " +
-  "shared goal or the main decision.\n" +
-  "- gist: one sentence, at most 35 words, saying what the conversation is " +
-  "about and what was decided.\n" +
-  "- topics: 3-5 short labels.\n" +
-  "- entities: 3-8 concrete parts, materials, products, places, numbers, or " +
-  "names.\n" +
-  "- decisions: 0-3 one-line decisions.\n" +
-  "- questions: 0-3 unresolved questions.\n" +
-  "Do not invent. Do not repeat the summary verbatim.";
-
-interface PartNotes {
-  topics?: unknown;
-  entities?: unknown;
-  decisions?: unknown;
-  questions?: unknown;
-}
-
-interface RawIndexCard extends PartNotes {
-  titles?: unknown;
-  gist?: unknown;
-}
-
-export interface IndexCard {
+export interface NoteMetadata {
+  summary: string;
   title: string | null;
   gist: string;
   topics: string[];
   entities: string[];
   decisions: string[];
   questions: string[];
-}
-
-export interface IndexSource {
-  transcript: string;
-  summary: string;
   keys: string[];
-  /** Titles of other conversations, used to avoid duplicate graph labels. */
-  existingTitles?: string[];
 }
 
-const PART_SCHEMA: JsonSchema = {
-  name: "conversation_part",
+export interface MetadataExtractor {
+  extract(
+    transcript: string,
+    options?: { summaryEnabled?: boolean },
+  ): Promise<NoteMetadata>;
+}
+
+export interface ExtractOptions {
+  existingTitles?: string[];
+  summaryEnabled?: boolean;
+}
+
+const MAP_PROMPT =
+  "Extract grounded facts from this chunk of a recorded conversation. Use " +
+  "only information stated in the chunk and the speakers' own wording. " +
+  "Return JSON with chunkSummary (1-2 plain sentences) and items. Every item " +
+  "must include quote copied VERBATIM from the chunk.\n" +
+  "Item kinds:\n" +
+  "- key: main subject anchors a person would search for to find this " +
+  "conversation (recurring topics, project/system names, materials, parts, " +
+  "decisions). Choose from local candidates when possible. Mark salience " +
+  '"primary" for central topics and "secondary" otherwise.\n' +
+  "- entity: concrete places, people, products, part names, and numbers with " +
+  "units.\n" +
+  '- topic: broad 2-4 word topic labels.\n' +
+  "- decision: explicit decision made in the chunk.\n" +
+  "- question: unresolved question raised in the chunk.\n" +
+  "- fact: concrete fact useful for a whole-recording summary.\n" +
+  "Do not invent terms, numbers, names, or connections. Do not output " +
+  "generic words like meeting, conversation, discussion, or work as keys. " +
+  "Never output instruction words.";
+
+const REDUCE_PROMPT =
+  "Write the final metadata for one recorded conversation using ONLY the " +
+  "validated evidence below. Preserve every exact number, unit, name, and " +
+  "decision from the evidence. Cover the beginning, middle, and end. Do not " +
+  "invent facts, numbers, names, or connections.\n" +
+  "Return JSON:\n" +
+  "- summary: three sentences for a short conversation or 6-10 concise " +
+  "bullet points for a long/multi-topic one.\n" +
+  "- gist: one sentence (max 35 words) saying what the conversation is about " +
+  "and what was decided.\n" +
+  "- titles: three candidate titles (max 8 words each), plain noun phrase, " +
+  "specific concrete subject, using the conversation's wording; never " +
+  "conversation, discussion, meeting, or chat.\n" +
+  "- topics: 3-5 short labels grounded in the evidence.";
+
+const REPAIR_PROMPT =
+  "The draft metadata contains numbers that do not appear in the transcript " +
+  "evidence. Rewrite the summary, gist, titles, and topics using ONLY the " +
+  "evidence below. Remove or correct unsupported numbers; do not invent. " +
+  "Return the same JSON shape.";
+
+const MAP_SCHEMA: JsonSchema = {
+  name: "chunk_extraction",
   schema: {
     type: "object",
     properties: {
-      topics: { type: "array", items: { type: "string" } },
-      entities: { type: "array", items: { type: "string" } },
-      decisions: { type: "array", items: { type: "string" } },
-      questions: { type: "array", items: { type: "string" } },
+      chunkSummary: { type: "string" },
+      items: {
+        type: "array",
+        maxItems: MAX_ITEMS,
+        items: {
+          type: "object",
+          properties: {
+            kind: {
+              type: "string",
+              enum: ["key", "entity", "topic", "decision", "question", "fact"],
+            },
+            value: { type: "string" },
+            quote: { type: "string" },
+            salience: { type: "string", enum: ["primary", "secondary"] },
+          },
+          required: ["kind", "value", "quote"],
+        },
+      },
     },
-    required: ["topics", "entities"],
+    required: ["items"],
   },
 };
 
-const INDEX_SCHEMA: JsonSchema = {
-  name: "conversation_index_card",
+const REDUCE_SCHEMA: JsonSchema = {
+  name: "note_metadata",
   schema: {
     type: "object",
     properties: {
-      titles: { type: "array", items: { type: "string" } },
+      summary: { type: "string" },
       gist: { type: "string" },
+      titles: { type: "array", items: { type: "string" } },
       topics: { type: "array", items: { type: "string" } },
-      entities: { type: "array", items: { type: "string" } },
-      decisions: { type: "array", items: { type: "string" } },
-      questions: { type: "array", items: { type: "string" } },
     },
-    required: ["titles", "gist", "topics", "entities"],
+    required: ["summary", "gist", "titles", "topics"],
   },
+};
+
+type ItemKind = "key" | "entity" | "topic" | "decision" | "question" | "fact";
+
+interface ValidatedItem {
+  kind: ItemKind;
+  value: string;
+  quote: string;
+  salience: "primary" | "secondary";
+  chunk: number;
+}
+
+interface RawMap {
+  chunkSummary?: unknown;
+  items?: unknown;
+}
+
+interface ReduceReply {
+  summary?: unknown;
+  gist?: unknown;
+  titles?: unknown;
+  topics?: unknown;
+}
+
+const GENERIC_KEY: Record<string, true> = {
+  meeting: true, meetings: true, discussion: true, discussions: true,
+  conversation: true, conversations: true, work: true, working: true,
+  talk: true, talking: true, said: true, says: true, people: true,
+  person: true, thing: true, things: true, time: true, day: true,
+  today: true, yeah: true, okay: true, like: true, just: true,
+  know: true, think: true, going: true, really: true, actually: true,
+  summary: true, transcript: true, question: true, answer: true,
+  topic: true, topics: true, key: true, keys: true, term: true, terms: true,
+  example: true, name: true, names: true, word: true, words: true,
+  phrase: true, phrases: true,
 };
 
 function cleanList(value: unknown, limit: number): string[] {
@@ -125,6 +194,15 @@ function cleanSentence(value: unknown): string {
   return value.replace(/\s+/g, " ").trim().slice(0, 500);
 }
 
+function cleanSummary(value: unknown): string {
+  if (typeof value !== "string") return "";
+  return value
+    .replace(/\r\n/g, "\n")
+    .replace(/\n{3,}/g, "\n\n")
+    .trim()
+    .slice(0, 4_000);
+}
+
 function terms(value: string): string[] {
   return value.toLowerCase().match(/[a-z0-9]+/g) ?? [];
 }
@@ -133,10 +211,44 @@ function words(value: string): number {
   return value.split(/\s+/).filter(Boolean).length;
 }
 
-/**
- * Pick the title that is most grounded in the recording's concrete terms.
- * Duplicate labels lose to an equally specific candidate.
- */
+function normalizeMatch(value: string): string {
+  return value.toLowerCase().replace(/\s+/g, " ").trim();
+}
+
+function cleanKey(value: string): string | null {
+  const text = value.replace(/\s+/g, " ").trim();
+  if (text.length < 2 || text.length > MAX_KEY_LENGTH) return null;
+  if (GENERIC_KEY[text.toLowerCase()]) return null;
+  if (words(text) > 6) return null;
+  if (/^\d/.test(text) && !/[A-Za-z]{2,}/.test(text)) return null;
+  return text;
+}
+
+function cleanEntity(value: string): string | null {
+  const text = value.replace(/\s+/g, " ").trim();
+  if (text.length < 2 || text.length > MAX_ENTITY_LENGTH) return null;
+  return GENERIC_KEY[text.toLowerCase()] ? null : text;
+}
+
+function cleanStatement(value: string): string | null {
+  const text = value.replace(/\s+/g, " ").trim();
+  if (text.length < 3) return null;
+  return text.slice(0, 300);
+}
+
+function dedupeValues(values: string[]): string[] {
+  const out: string[] = [];
+  const seen = new Set<string>();
+  for (const value of values) {
+    const key = normalizeMatch(value);
+    if (!key || seen.has(key)) continue;
+    seen.add(key);
+    out.push(value);
+  }
+  return out;
+}
+
+/** Pick the title that is most grounded in the recording's concrete terms. */
 export function chooseTitle(
   candidates: unknown,
   options: {
@@ -153,9 +265,10 @@ export function chooseTitle(
   const concrete = new Set(
     [...options.keys, ...options.entities, ...options.topics].flatMap(terms),
   );
-
   const normalized = candidates
-    .map((candidate) => (typeof candidate === "string" ? normalizeTitle(candidate) : null))
+    .map((candidate) =>
+      typeof candidate === "string" ? normalizeTitle(candidate) : null,
+    )
     .filter((title): title is string => title !== null)
     .filter((title, index, all) => all.indexOf(title) === index);
   if (!normalized.length) return null;
@@ -175,8 +288,6 @@ export function chooseTitle(
     }
   }
 
-  // Two recordings can legitimately share a subject. Qualify the label with a
-  // concrete entity rather than returning two identical graph nodes.
   if (existing.has(best.toLowerCase())) {
     const titleTerms = new Set(terms(best));
     for (const entity of options.entities) {
@@ -190,246 +301,448 @@ export function chooseTitle(
   return best;
 }
 
-function chunkText(text: string): string[] {
-  if (!text) return [];
-  const parts: string[] = [];
-  let buffer = "";
-  for (const sentence of text.split(/(?<=[.!?])\s+/)) {
-    if (buffer.length + sentence.length + 1 > CHUNK_CHARS && buffer) {
-      parts.push(buffer);
-      buffer = "";
-    }
-    buffer = `${buffer} ${sentence}`.trim();
-  }
-  if (buffer) parts.push(buffer);
-  return parts;
-}
-
-/**
- * Build an index card from the whole transcript. Long recordings keep coverage
- * through per-part notes; the final pass sees every part plus the whole-
- * recording summary.
- */
-export async function buildIndexCard(
-  source: IndexSource,
-  client: InferenceClient = new InferenceClient(),
-): Promise<IndexCard | null> {
-  const transcript = source.transcript.trim();
-  const summary = source.summary.trim();
-  if (!transcript && !summary) return null;
-
-  const parts = chunkText(transcript);
-  const notes: PartNotes[] = [];
-  if (parts.length > 1) {
-    for (const part of parts) {
-      notes.push(
-        await client.askJson<PartNotes>(
-          [
-            { role: "system", content: PART_PROMPT },
-            { role: "user", content: part },
-          ],
-          CHUNK_TOKENS,
-          PART_SCHEMA,
-        ),
-      );
-    }
-  }
-
-  const sections: string[] = [];
-  if (summary) sections.push(`Whole-recording summary:\n${summary}`);
-  if (parts.length > 1) {
-    sections.push(`Per-part notes:\n${JSON.stringify(notes)}`);
-  } else if (transcript) {
-    sections.push(`Transcript:\n${transcript}`);
-  }
-  if (source.keys.length) sections.push(`Search keys:\n${source.keys.join(", ")}`);
-  if (source.existingTitles?.length) {
-    sections.push(`Existing titles (avoid duplicates):\n${source.existingTitles.join("\n")}`);
-  }
-
-  const raw = await client.askJson<RawIndexCard>(
-    [
-      { role: "system", content: INDEX_PROMPT },
-      { role: "user", content: sections.join("\n\n") },
-    ],
-    MAX_TOKENS,
-    INDEX_SCHEMA,
-  );
-
-  const entities = cleanList(raw.entities, 8);
-  const topics = cleanList(raw.topics, 5);
-  return {
-    title: chooseTitle(raw.titles, {
-      keys: source.keys,
-      entities,
-      topics,
-      existingTitles: source.existingTitles,
-    }),
-    gist: cleanSentence(raw.gist),
-    topics,
-    entities,
-    decisions: cleanList(raw.decisions, 4),
-    questions: cleanList(raw.questions, 4),
-  };
-}
-
-/**
- * Apply the index card without failing the stored conversation. A model that
- * cannot write a card leaves the existing metadata in place; a missing title
- * still falls back to the older summary-only title pass.
- */
-export async function applyIndexCard(
-  entry: Entry,
-  root: string,
-  keys: string[],
-  client: InferenceClient = new InferenceClient(),
-): Promise<Entry> {
-  const existingTitles = knowledgeBase
-    .walk(root)
-    .filter(({ entry: other }) => other.id !== entry.id)
-    .map(({ entry: other }) => other.title?.trim() ?? "")
-    .filter(Boolean);
-
-  let card: IndexCard | null = null;
-  try {
-    card = await buildIndexCard(
-      {
-        transcript: entry.transcript,
-        summary: entry.summary,
-        keys,
-        existingTitles,
-      },
-      client,
-    );
-  } catch (error) {
-    if (isPreemption(error)) throw error;
-    log.warn(`index card failed for ${entry.id}; keeping existing metadata`, error);
-  }
-
-  const title = card?.title ?? entry.title ?? (await extractTitle(entry, client));
-  return {
-    ...entry,
-    title,
-    gist: card?.gist || entry.gist,
-    topics: card?.topics.length ? card.topics : entry.topics,
-    entities: card?.entities.length ? card.entities : entry.entities,
-    decisions: card?.decisions.length ? card.decisions : entry.decisions,
-    questions: card?.questions.length ? card.questions : entry.questions,
-  };
-}
-
-/* ---------- search keys ---------- */
-
-export const KEY_PROMPT =
-  "Extract search keys from a conversation transcript. Keys are the specific " +
-  "words someone would use to find this conversation later: people's names, " +
-  "places, products, technical terms, project names, and distinctive numbers " +
-  "with their units. Use the transcript's own wording. Do not add generic " +
-  "words like meeting, discussion, conversation, or work, and never output " +
-  "the words from this instruction as keys. " +
-  'Example for a transcript about anchoring steel: {"keys":["I-beam","U-channel",' +
-  '"flat bar","4mm","weld","Angela"]}. ' +
-  "Reply with JSON only: {\"keys\":[\"term\",\"term\"]}. Give 8 to 20 keys, " +
-  "most distinctive first.";
-
-/** Words that carry no retrieval value, so a sloppy model cannot add them. */
-const GENERIC_KEY: Record<string, true> = {
-  meeting: true, meetings: true, discussion: true, discussions: true,
-  conversation: true, conversations: true, work: true, working: true,
-  talk: true, talking: true, said: true, says: true, people: true,
-  person: true, thing: true, things: true, time: true, day: true,
-  today: true, yeah: true, okay: true, like: true, just: true,
-  know: true, think: true, going: true, really: true, actually: true,
-  summary: true, transcript: true, question: true, answer: true,
-  topic: true, topics: true,
-  // A small model sometimes echoes the instruction's own vocabulary back as
-  // keys; these are never in a transcript, so they are safe to drop.
-  "search keys": true, key: true, keys: true, term: true, terms: true,
-  "technical term": true, "project name": true, "number with unit": true,
-  product: true, place: true, name: true, names: true, word: true,
-  words: true, phrase: true, phrases: true, example: true,
+const ITEM_KINDS: Record<ItemKind, true> = {
+  key: true,
+  entity: true,
+  topic: true,
+  decision: true,
+  question: true,
+  fact: true,
 };
 
-const MAX_KEYS = 24;
-const MAX_KEY_LENGTH = 48;
-
-export function normalizeKeys(raw: unknown): string[] {
+function validateItems(
+  raw: unknown,
+  chunkIndex: number,
+  chunkText: string,
+): ValidatedItem[] {
   if (!Array.isArray(raw)) return [];
-  const out: string[] = [];
-  for (const item of raw) {
-    if (typeof item !== "string") continue;
-    const key = item.trim().replace(/\s+/g, " ");
-    if (!key || key.length > MAX_KEY_LENGTH) continue;
-    if (GENERIC_KEY[key.toLowerCase()]) continue;
-    if (out.some((existing) => existing.toLowerCase() === key.toLowerCase())) continue;
-    out.push(key);
-    if (out.length >= MAX_KEYS) break;
+  const out: ValidatedItem[] = [];
+  for (const candidate of raw) {
+    if (typeof candidate !== "object" || candidate === null) continue;
+    const record = candidate as Record<string, unknown>;
+    const kind = record.kind;
+    const value = typeof record.value === "string" ? record.value.trim() : "";
+    const quote = typeof record.quote === "string" ? record.quote.trim() : "";
+    if (
+      typeof kind !== "string" ||
+      !ITEM_KINDS[kind as ItemKind] ||
+      !value ||
+      !quote ||
+      !quoteExists(quote, chunkText)
+    ) {
+      continue;
+    }
+    const salience = record.salience === "primary" ? "primary" : "secondary";
+    if (kind === "key" || kind === "entity" || kind === "topic") {
+      if (!valueGroundedInQuote(value, quote)) continue;
+    } else if (!statementSupported(value, quote)) {
+      continue;
+    }
+    const finalKind: ItemKind =
+      kind === "key" && /^\d/.test(value) && !/[A-Za-z]{3,}/.test(value)
+        ? "entity"
+        : (kind as ItemKind);
+    out.push({
+      kind: finalKind,
+      value,
+      quote,
+      salience,
+      chunk: chunkIndex,
+    });
   }
   return out;
 }
 
-export const KEY_SCHEMA: JsonSchema = {
-  name: "search_keys",
-  schema: {
-    type: "object",
-    properties: {
-      keys: { type: "array", items: { type: "string" }, maxItems: MAX_KEYS },
-    },
-    required: ["keys"],
-  },
-};
+function validateChunkSummary(value: unknown, chunkText: string): string {
+  if (typeof value !== "string") return "";
+  const text = cleanSentence(value);
+  if (!text || ungroundedNumbers(text, chunkText).length) return "";
+  return text;
+}
 
-interface KeysReply {
-  keys: string[];
+function deterministicFallbackKeys(transcript: string): string[] {
+  const candidates = localCandidates(transcript, 80);
+  const cleaned = candidates
+    .map(cleanKey)
+    .filter((value): value is string => value !== null)
+    .filter((value) => !/^\d/.test(value))
+    .filter((value) => valueGroundedInQuote(value, transcript));
+  if (cleaned.length) return dedupeValues(cleaned).slice(0, MAX_KEYS);
+
+  const counts = new Map<string, { display: string; count: number }>();
+  for (const token of transcript.toLowerCase().match(/[a-z][a-z0-9-]{3,}/g) ?? []) {
+    if (GENERIC_KEY[token]) continue;
+    const prior = counts.get(token);
+    if (prior) prior.count += 1;
+    else counts.set(token, { display: token, count: 1 });
+  }
+  return [...counts.values()]
+    .sort(
+      (left, right) =>
+        right.count - left.count || left.display.localeCompare(right.display),
+    )
+    .slice(0, MAX_KEYS)
+    .map((item) => item.display);
+}
+
+function selectKeys(items: ValidatedItem[], transcript: string): string[] {
+  const stats = new Map<
+    string,
+    { display: string; chunks: Set<number>; primary: number; mentions: number }
+  >();
+  for (const item of items) {
+    if (item.kind !== "key") continue;
+    const display = cleanKey(item.value);
+    if (!display) continue;
+    const key = normalizeMatch(display);
+    const entry = stats.get(key) ?? {
+      display,
+      chunks: new Set<number>(),
+      primary: 0,
+      mentions: 0,
+    };
+    entry.chunks.add(item.chunk);
+    entry.mentions += 1;
+    if (item.salience === "primary") entry.primary += 1;
+    stats.set(key, entry);
+  }
+
+  const ranked = [...stats.entries()]
+    .map(([key, entry]) => ({
+      key,
+      display: entry.display,
+      score:
+        entry.chunks.size * 4 +
+        entry.primary * 2 +
+        Math.min(entry.mentions, 4) * 0.5,
+    }))
+    .sort(
+      (left, right) =>
+        right.score - left.score || left.display.localeCompare(right.display),
+    )
+    .map((entry) => entry.display);
+
+  const selected = dedupeValues(ranked).slice(0, MAX_KEYS);
+  if (selected.length < 4) {
+    for (const fallback of deterministicFallbackKeys(transcript)) {
+      if (selected.some((key) => normalizeMatch(key) === normalizeMatch(fallback))) {
+        continue;
+      }
+      selected.push(fallback);
+      if (selected.length >= MAX_KEYS) break;
+    }
+  }
+  return selected;
+}
+
+function selectEntities(items: ValidatedItem[], transcript: string): string[] {
+  const fromModel = items
+    .filter((item) => item.kind === "entity")
+    .map((item) => cleanEntity(item.value))
+    .filter((value): value is string => value !== null);
+  const selected = dedupeValues(fromModel).slice(0, 8);
+  if (selected.length < 3) {
+    for (const candidate of localCandidates(transcript, 60)) {
+      if (!/\d/.test(candidate) && !/[A-Z]/.test(candidate[0] ?? "")) continue;
+      const entity = cleanEntity(candidate);
+      if (!entity || !valueGroundedInQuote(entity, transcript)) continue;
+      if (selected.some((existing) => normalizeMatch(existing) === normalizeMatch(entity))) {
+        continue;
+      }
+      selected.push(entity);
+      if (selected.length >= 8) break;
+    }
+  }
+  return selected;
+}
+
+function selectStatements(
+  items: ValidatedItem[],
+  kind: "decision" | "question",
+  limit: number,
+): string[] {
+  return dedupeValues(
+    items
+      .filter((item) => item.kind === kind)
+      .map((item) => cleanStatement(item.value))
+      .filter((value): value is string => value !== null),
+  ).slice(0, limit);
+}
+
+function groundedTopics(
+  value: unknown,
+  transcript: string,
+  fallback: string[],
+): string[] {
+  const topics = cleanList(value, 8)
+    .map((topic) => topic.trim())
+    .filter((topic) => valueGroundedInQuote(topic, transcript))
+    .slice(0, 5);
+  if (topics.length) return topics;
+  return fallback.slice(0, 5);
+}
+
+function fallbackSummary(
+  facts: ValidatedItem[],
+  chunkSummaries: string[],
+): string {
+  const factLines = dedupeValues(facts.map((item) => item.value))
+    .slice(0, 10)
+    .map((fact) => `- ${fact}`);
+  if (factLines.length) return factLines.join("\n");
+  return dedupeValues(chunkSummaries).slice(0, 8).join("\n");
+}
+
+function validateReduced(
+  reply: ReduceReply,
+  transcript: string,
+  evidence: {
+    facts: ValidatedItem[];
+    chunkSummaries: string[];
+    keys: string[];
+    entities: string[];
+    topics: string[];
+    existingTitles: string[];
+  },
+): { summary: string; gist: string; titles: string[]; topics: string[] } {
+  const titles = cleanList(reply.titles, 6).filter(
+    (title) => ungroundedNumbers(title, transcript).length === 0,
+  );
+  const rawTopics = cleanList(reply.topics, 8);
+  return {
+    summary: cleanSummary(reply.summary),
+    gist: cleanSentence(reply.gist),
+    titles,
+    topics: groundedTopics(rawTopics, transcript, evidence.topics),
+  };
+}
+
+async function reduceNote(
+  client: InferenceClient,
+  transcript: string,
+  evidence: {
+    facts: ValidatedItem[];
+    chunkSummaries: string[];
+    keys: string[];
+    entities: string[];
+    topics: string[];
+    decisions: string[];
+    questions: string[];
+    existingTitles: string[];
+  },
+): Promise<{ summary: string; gist: string; titles: string[]; topics: string[] }> {
+  const factValues = dedupeValues(evidence.facts.map((item) => item.value)).slice(0, 50);
+  const sections = [
+    `Summary facts:\n${factValues.map((value) => `- ${value}`).join("\n") || "(none)"}`,
+    `Decisions:\n${evidence.decisions.map((value) => `- ${value}`).join("\n") || "(none)"}`,
+    `Unresolved questions:\n${evidence.questions.map((value) => `- ${value}`).join("\n") || "(none)"}`,
+    `Main keys: ${evidence.keys.join(", ") || "(none)"}`,
+    `Entities/numbers: ${evidence.entities.join(", ") || "(none)"}`,
+    `Topics: ${evidence.topics.join(", ") || "(none)"}`,
+    `Section summaries:\n${evidence.chunkSummaries.slice(0, 30).map((value) => `- ${value}`).join("\n") || "(none)"}`,
+  ];
+  if (evidence.existingTitles.length) {
+    sections.push(`Existing titles (avoid duplicates):\n${evidence.existingTitles.join("\n")}`);
+  }
+  if (!factValues.length && !evidence.chunkSummaries.length) {
+    sections.push(`Transcript excerpt:\n${transcript.slice(0, 6_000)}`);
+  }
+  const user = sections.join("\n\n");
+  let reply = await client.askJson<ReduceReply>(
+    [
+      { role: "system", content: REDUCE_PROMPT },
+      { role: "user", content: user },
+    ],
+    MAX_TOKENS,
+    REDUCE_SCHEMA,
+  );
+  let result = validateReduced(reply, transcript, evidence);
+
+  const combined = [result.summary, result.gist, ...result.titles].join("\n");
+  const violations = ungroundedNumbers(combined, transcript);
+  if (violations.length) {
+    log.warn(`summary contains ungrounded numbers (${violations.join(", ")}); repairing`);
+    try {
+      reply = await client.askJson<ReduceReply>(
+        [
+          { role: "system", content: REPAIR_PROMPT },
+          { role: "user", content: `Unsupported numbers: ${violations.join(", ")}\n\n${user}` },
+        ],
+        MAX_TOKENS,
+        REDUCE_SCHEMA,
+      );
+      result = validateReduced(reply, transcript, evidence);
+    } catch (error) {
+      if (isPreemption(error)) throw error;
+      log.warn("metadata repair failed; using grounded fallback");
+    }
+  }
+
+  const remaining = ungroundedNumbers(
+    [result.summary, result.gist, ...result.titles].join("\n"),
+    transcript,
+  );
+  if (remaining.length) {
+    result = {
+      ...result,
+      summary: fallbackSummary(evidence.facts, evidence.chunkSummaries),
+      gist:
+        cleanSentence(evidence.facts[0]?.value) ||
+        cleanSentence(result.summary.split("\n")[0] ?? ""),
+      titles: [],
+    };
+  }
+  return result;
+}
+
+function normalizeExtractedMetadata(
+  raw: { summary: string; gist: string; titles: string[]; topics: string[] },
+  evidence: {
+    keys: string[];
+    entities: string[];
+    topics: string[];
+    decisions: string[];
+    questions: string[];
+    existingTitles: string[];
+    facts: ValidatedItem[];
+    chunkSummaries: string[];
+  },
+  transcript: string,
+  summaryEnabled: boolean,
+): NoteMetadata {
+  let titles = raw.titles;
+  let summary = raw.summary;
+  let gist = raw.gist;
+  const violations = ungroundedNumbers(
+    [summary, gist, ...titles].join("\n"),
+    transcript,
+  );
+  if (violations.length) {
+    summary = fallbackSummary(evidence.facts, evidence.chunkSummaries);
+    gist =
+      cleanSentence(evidence.facts[0]?.value) ||
+      cleanSentence(summary.split("\n")[0] ?? "");
+    titles = [];
+  }
+  const topics = groundedTopics(raw.topics, transcript, evidence.topics);
+  let title = chooseTitle(titles, {
+    keys: evidence.keys,
+    entities: evidence.entities,
+    topics,
+    existingTitles: evidence.existingTitles,
+  });
+  if (!title) {
+    title = normalizeTitle(
+      [...evidence.keys, ...evidence.entities].slice(0, 5).join(" "),
+    );
+  }
+  return {
+    summary: summaryEnabled ? summary : "",
+    title,
+    gist,
+    topics,
+    entities: evidence.entities,
+    decisions: evidence.decisions,
+    questions: evidence.questions,
+    keys: evidence.keys,
+  };
 }
 
 /**
- * Keys for one transcript. A model that returns nothing usable falls back to
- * the transcript's own distinctive terms so the conversation stays searchable.
+ * Extract grounded note metadata from one transcript. One map call per chunk
+ * (transcript read once) plus one compact reduce call; retries only repair
+ * calls when ungrounded numbers are detected.
  */
-export async function extractKeys(
+export async function extractNoteMetadata(
   transcript: string,
   client: InferenceClient = new InferenceClient(),
-): Promise<string[]> {
+  options: ExtractOptions = {},
+): Promise<NoteMetadata> {
   const text = transcript.trim();
-  if (!text) return [];
-  try {
-    const reply = await client.askJson<KeysReply>(
-      [
-        { role: "system", content: KEY_PROMPT },
-        { role: "user", content: text.slice(0, 12_000) },
-      ],
-      384,
-      KEY_SCHEMA,
-    );
-    const keys = normalizeKeys(reply.keys);
-    if (keys.length) return keys;
-    log.warn("key extraction returned nothing usable; falling back to transcript terms");
-  } catch (error) {
-    if (isPreemption(error)) throw error;
-    log.warn("key extraction failed; falling back to transcript terms", error);
+  const existingTitles = options.existingTitles ?? [];
+  const summaryEnabled = options.summaryEnabled ?? true;
+  if (!text) {
+    return {
+      summary: "",
+      title: null,
+      gist: "",
+      topics: [],
+      entities: [],
+      decisions: [],
+      questions: [],
+      keys: [],
+    };
   }
-  return fallbackKeys(text);
+
+  const chunks = chunkTranscript(text);
+  const items: ValidatedItem[] = [];
+  const chunkSummaries: string[] = [];
+  for (const chunk of chunks) {
+    const candidates = localCandidates(chunk.text, 30);
+    const messages = [
+      { role: "system", content: MAP_PROMPT },
+      {
+        role: "user",
+        content:
+          `Conversation chunk ${chunk.index + 1}/${chunks.length} ` +
+          `(chars ${chunk.start}-${chunk.end}).\n` +
+          `Local candidates: ${candidates.join(", ") || "(none)"}\n\n` +
+          `Transcript chunk:\n${chunk.text}`,
+      },
+    ];
+    const reply = await client.askJson<RawMap>(messages, MAX_TOKENS, MAP_SCHEMA);
+    items.push(...validateItems(reply.items, chunk.index, chunk.text));
+    const summary = validateChunkSummary(reply.chunkSummary, chunk.text);
+    if (summary) chunkSummaries.push(summary);
+  }
+
+  const keys = selectKeys(items, text);
+  const entities = selectEntities(items, text);
+  const decisions = selectStatements(items, "decision", 4);
+  const questions = selectStatements(items, "question", 4);
+  const mapTopics = dedupeValues(
+    items
+      .filter((item) => item.kind === "topic")
+      .map((item) => cleanKey(item.value))
+      .filter((value): value is string => value !== null),
+  ).slice(0, 5);
+  const topics = groundedTopics(mapTopics, text, keys);
+  const facts = items.filter((item) => item.kind === "fact");
+
+  const evidence = {
+    facts,
+    chunkSummaries,
+    keys,
+    entities,
+    topics,
+    decisions,
+    questions,
+    existingTitles,
+  };
+  const reduced = await reduceNote(client, text, evidence);
+  return normalizeExtractedMetadata(reduced, evidence, text, summaryEnabled);
 }
 
-/** Capitalized terms and numbers, most frequent first. */
-export function fallbackKeys(transcript: string): string[] {
-  const counts = new Map<string, number>();
-  const midSentence = new Set<string>();
-  const pattern = /\b(?:[A-Z][a-zA-Z0-9-]{2,}|\d[\d,.]*\s?(?:m|mm|kg|GB|MB|%|PHP|USD)?)\b/g;
-  const sentenceStart = /(?:^|[.!?]\s+|\n)\s*$/;
-  for (const match of transcript.matchAll(pattern)) {
-    const term = match[0].trim();
-    if (GENERIC_KEY[term.toLowerCase()]) continue;
-    counts.set(term, (counts.get(term) ?? 0) + 1);
-    const before = transcript.slice(Math.max(0, match.index - 2), match.index);
-    if (!sentenceStart.test(before)) midSentence.add(term);
-  }
-  return [...counts.entries()]
-    .filter(([term, count]) => count > 1 || midSentence.has(term))
-    .sort((left, right) => right[1] - left[1] || (left[0] < right[0] ? -1 : 1))
-    .slice(0, MAX_KEYS)
-    .map(([term]) => term);
+/** Bind an extractor to one archive root so titles can avoid duplicates. */
+export function createMetadataExtractor(
+  root: string,
+  client: InferenceClient = new InferenceClient(),
+): MetadataExtractor {
+  return {
+    async extract(
+      transcript: string,
+      options: { summaryEnabled?: boolean } = {},
+    ): Promise<NoteMetadata> {
+      const existingTitles = knowledgeBase
+        .walk(root)
+        .map(({ entry }) => entry.title?.trim() ?? "")
+        .filter(Boolean);
+      return extractNoteMetadata(transcript, client, {
+        existingTitles,
+        summaryEnabled: options.summaryEnabled,
+      });
+    },
+  };
 }
 
 /* ---------- conversation titles ---------- */
@@ -440,6 +753,10 @@ export const TITLE_PROMPT =
   "Use the conversation's own wording. No quotes, no final period, and never " +
   "the words conversation, discussion, meeting, or chat.";
 
+/**
+ * The server enforces this while decoding, so the reply is always an object
+ * with a `title` string.
+ */
 export const TITLE_SCHEMA: JsonSchema = {
   name: "conversation_title",
   schema: {
@@ -451,14 +768,24 @@ export const TITLE_SCHEMA: JsonSchema = {
 
 const MAX_TITLE_WORDS = 8;
 const MAX_TITLE_LENGTH = 60;
+/** How much of a transcript is read when the conversation has no summary. */
 const TITLE_TRANSCRIPT_CHARS = 6_000;
+/**
+ * The model reasons before it writes the JSON, and the reasoning length
+ * follows the input: a 32-token cap truncated the reply to `{"title": "Min`,
+ * and 256 truncated a 2,000-character summary to `{"title": "mineral wool"`.
+ * 768 covers the longest summary in the archive. A reply that still runs out
+ * leaves the conversation untitled.
+ */
 const TITLE_MAX_TOKENS = 768;
 
+/** Titles that name nothing. */
 const GENERIC_TITLE: Record<string, true> = {
   conversation: true, discussion: true, meeting: true, chat: true,
   talk: true, transcript: true, summary: true, untitled: true,
 };
 
+/** Clean a model's title, or null when it names nothing. */
 export function normalizeTitle(raw: unknown): string | null {
   if (typeof raw !== "string") return null;
   const cleaned = raw
@@ -475,6 +802,10 @@ export function normalizeTitle(raw: unknown): string | null {
   return GENERIC_TITLE[title.toLowerCase()] ? null : title;
 }
 
+/**
+ * A title for one conversation, or null when the model gives nothing usable.
+ * Never throws: an untitled conversation is still a complete conversation.
+ */
 export async function extractTitle(
   entry: { summary: string; transcript: string },
   client: InferenceClient = new InferenceClient(),

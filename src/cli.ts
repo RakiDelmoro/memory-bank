@@ -16,7 +16,7 @@ import { logger } from "./log.ts";
 import { runSerial } from "./receiver.ts";
 import { askTree } from "./tree.ts";
 import { LlmNavigator } from "./tree-llm.ts";
-import { applyIndexCard, extractKeys } from "./metadata.ts";
+import { createMetadataExtractor } from "./metadata.ts";
 import { startServer, SearchService } from "./api.ts";
 import {
   errorPath,
@@ -24,7 +24,6 @@ import {
   runWorker,
   skipPath,
   transcribeRecording,
-  type EnrichEntry,
   type Transcriber,
 } from "./worker.ts";
 
@@ -63,20 +62,6 @@ async function receiver(args: string[]): Promise<void> {
   );
 }
 
-function entryEnricher(root: string, inference: InferenceClient): EnrichEntry {
-  return async (entry) => {
-    const keys = await extractKeys(entry.transcript, inference);
-    if (!keys.length) {
-      throw new Error(`${entry.id}: no search keys could be extracted`);
-    }
-    const updated = await applyIndexCard(entry, root, keys, inference);
-    log.info(
-      `${entry.id}: ${keys.length} keys${updated.title ? `, "${updated.title}"` : ", untitled"}`,
-    );
-    return { ...updated, keys };
-  };
-}
-
 async function worker(args: string[]): Promise<void> {
   const parsed = valuesOf(args, {
     "knowledge-base": { type: "string" },
@@ -89,6 +74,7 @@ async function worker(args: string[]): Promise<void> {
   const manager = new ModelManager();
   const server = startModelServer(manager);
   const inference = new InferenceClient({ priority: "background" });
+  const metadata = createMetadataExtractor(root, inference);
   const transcriber: Transcriber = {
     transcribe: (path) => manager.transcribe(path),
   };
@@ -111,7 +97,7 @@ async function worker(args: string[]): Promise<void> {
       transcriber,
       summarizer: inference,
       once: flag(parsed.values.once),
-      enrich: entryEnricher(root, inference),
+      metadata,
       warm: () => manager.warmLlm(),
     });
   } finally {
@@ -289,7 +275,7 @@ async function main(): Promise<void> {
     // is written once so an interruption cannot leave a half-indexed entry.
     const row = await indexTranscript(stored, inference, root, {
       force,
-      enrich: entryEnricher(root, inference),
+      metadata: createMetadataExtractor(root, inference),
     });
     for (const marker of [errorPath(audioPath), skipPath(audioPath)]) {
       try {

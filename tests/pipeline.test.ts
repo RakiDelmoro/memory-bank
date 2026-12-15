@@ -235,6 +235,40 @@ describe("pipeline", () => {
     ).toBe("We discussed the visa paperwork.");
   });
 
+  test("stores grounded metadata from the production extractor", async () => {
+    const root = tempRoot();
+    const recordings = join(root, "recordings");
+    const path = recording(recordings);
+    writeFileSync(donePath(path), "done\n");
+    const fake = new FakeTranscriber();
+    const kb = join(root, "kb");
+    expect(await transcribePending(kb, recordings, fake)).toBe(1);
+
+    let seen = "";
+    const metadata = {
+      extract: async (transcript: string) => {
+        seen = transcript;
+        return {
+          summary: "- Grounded summary.",
+          title: "Grounded title",
+          gist: "Grounded gist.",
+          topics: ["visa"],
+          entities: ["paperwork"],
+          decisions: ["Submit the visa forms."],
+          questions: ["Is the paperwork complete?"],
+          keys: ["visa paperwork"],
+        };
+      },
+    };
+    expect(await storePending(kb, recordings, fake, { metadata })).toBe(1);
+    expect(seen).toContain("visa paperwork");
+    const entry = knowledgeBase.get(kb, "20261128-120000-rep01");
+    expect(entry?.summary).toBe("- Grounded summary.");
+    expect(entry?.title).toBe("Grounded title");
+    expect(entry?.keys).toEqual(["visa paperwork"]);
+    expect(entry?.entities).toEqual(["paperwork"]);
+  });
+
   test("leaves a preempted recording queued without an error marker", async () => {
     const root = tempRoot();
     const recordings = join(root, "recordings");
