@@ -14,7 +14,6 @@
 
 import type { NeuralData, NeuralNode, TopicCluster } from "../../src/types.ts";
 import {
-  MAX_LABELS,
   MAX_LINKS_DRAWN,
   MAX_NODES_DRAWN,
   MIN_NODE_RADIUS,
@@ -90,6 +89,8 @@ const NODE_SIZE_EXPONENT = 0.3;
 /** Names are invisible at fit and fade in as you zoom, as in Obsidian. */
 const LABEL_FADE_START = 0.55;
 const LABEL_FADE_END = 1.1;
+/** Only MD notes are shown at rest, so the title budget can be larger. */
+const REST_LABEL_LIMIT = 24;
 /** Viewport kept clear for the brand above and the controls below. */
 const PAD_X = 90;
 const PAD_TOP = 104;
@@ -132,6 +133,7 @@ const ctx = canvas.getContext("2d")!;
  */
 const brainArt = new Image();
 let brainTint: HTMLCanvasElement | null = null;
+let brainGlow: HTMLCanvasElement | null = null;
 brainArt.onload = () => {
   const layer = document.createElement("canvas");
   layer.width = brainArt.naturalWidth;
@@ -147,10 +149,18 @@ brainArt.onload = () => {
     data[index] = 95;
     data[index + 1] = 230;
     data[index + 2] = 255;
-    data[index + 3] = Math.round(255 * alpha * ink * 0.62);
+    data[index + 3] = Math.round(255 * alpha * ink * 0.95);
   }
   target.putImageData(image, 0, 0);
+  const glow = document.createElement("canvas");
+  glow.width = layer.width;
+  glow.height = layer.height;
+  const glowCtx = glow.getContext("2d")!;
+  glowCtx.filter = "blur(9px)";
+  glowCtx.drawImage(layer, 0, 0);
+  glowCtx.filter = "none";
   brainTint = layer;
+  brainGlow = glow;
   scheduleRender();
 };
 brainArt.src = "/brain.png";
@@ -187,6 +197,8 @@ const state = {
   focused: null as GraphNode | null,
   hovered: null as GraphNode | null,
 };
+/** The MD note whose keys and related notes are expanded on hover/focus. */
+let expansionId: string | null = null;
 
 let askOpen = false;
 let askBusy = false;
@@ -506,6 +518,7 @@ function spreadVisibleNodeDensity(): void {
 }
 
 function build(data: NeuralData): void {
+  expansionId = null;
   const linkCount = new Map<string, number>();
   for (const link of data.links) {
     linkCount.set(link.source, (linkCount.get(link.source) ?? 0) + 1);
@@ -593,43 +606,34 @@ function build(data: NeuralData): void {
 }
 
 /**
- * What lights up when a node is clicked.
- *
- *   core    — the node and its direct neighbours: a conversation's keys, or
- *             the conversations that mention a key.
- *   related — one step further, and only through keys shared by two or more
- *             conversations: the conversations a conversation is tied to, or
- *             the keys its conversations have in common.
- *
- * The other conversations' own keys stay dark. Lighting every key of every
- * related conversation lit more than a third of the graph for one key.
+ * Each node on the default view is one Markdown note in the knowledge base.
+ * Hovering or focusing a note expands its search keys and the notes connected
+ * through those keys; everything else stays collapsed to notes only.
  */
-function highlight(
-  node: GraphNode,
-  includeRelated = true,
-): { core: Set<string>; related: Set<string> } {
-  const core = new Set<string>([node.id]);
-  const related = new Set<string>();
-  const neighbours = adjacency.get(node.id) ?? new Set<string>();
-  for (const id of neighbours) core.add(id);
-  if (!includeRelated) return { core, related };
-  if (node.kind === "conversation") {
-    for (const keyId of neighbours) {
-      for (const other of adjacency.get(keyId) ?? []) {
-        if (other !== node.id) related.add(other);
-      }
-    }
-    return { core, related };
+function expansionAnchor(): GraphNode | null {
+  if (!expansionId) return null;
+  const node = nodeById.get(expansionId);
+  if (!node || node.kind !== "conversation" || !drawBudget.has(node.id)) return null;
+  return node;
+}
+
+function expansionKeys(anchor: GraphNode): Set<string> {
+  const keys = new Set<string>();
+  for (const id of adjacency.get(anchor.id) ?? []) {
+    if (drawBudget.has(id)) keys.add(id);
   }
-  const counts = new Map<string, number>();
-  for (const conversationId of neighbours) {
-    for (const other of adjacency.get(conversationId) ?? []) {
-      if (other === node.id || nodeById.get(other)!.refs.length < 2) continue;
-      counts.set(other, (counts.get(other) ?? 0) + 1);
+  return keys;
+}
+
+function expansionCore(anchor: GraphNode): Set<string> {
+  const core = new Set<string>([anchor.id]);
+  for (const keyId of expansionKeys(anchor)) {
+    core.add(keyId);
+    for (const otherId of adjacency.get(keyId) ?? []) {
+      if (nodeById.get(otherId)?.kind === "conversation") core.add(otherId);
     }
   }
-  for (const [id, count] of counts) if (count >= 2) related.add(id);
-  return { core, related };
+  return core;
 }
 
 /* ---------- view ---------- */
@@ -693,30 +697,21 @@ function zoomAt(px: number, py: number, factor: number): void {
   scheduleRender();
 }
 
-/**
- * Single-conversation keys have no links, so at rest they are visual dust.
- * They appear only while their conversation is hovered or focused, leaving a
- * clean graph without the old background lattice.
- */
-function isDisplayed(node: GraphNode): boolean {
+function isDisplayed(node: GraphNode, expandedKeys: Set<string> | null): boolean {
   if (!drawBudget.has(node.id)) return false;
-  if (node.kind === "conversation" || node.refs.length >= 2) return true;
-  const hot =
-    state.hovered?.kind === "conversation"
-      ? state.hovered
-      : state.focused?.kind === "conversation"
-        ? state.focused
-        : null;
-  return Boolean(hot && node.refs.includes(hot.refs[0]!));
+  if (node.kind === "conversation") return true;
+  return Boolean(expandedKeys?.has(node.id));
 }
 
 function project(): void {
+  const anchor = expansionAnchor();
+  const expandedKeys = anchor ? expansionKeys(anchor) : null;
   for (const node of nodes) {
     node.sx = node.wx * view.scale + view.ox;
     node.sy = node.wy * view.scale + view.oy;
     node.sr = Math.max(MIN_NODE_RADIUS, node.radius * view.scale);
     node.visible =
-      isDisplayed(node) &&
+      isDisplayed(node, expandedKeys) &&
       node.sx + node.sr > 0 &&
       node.sx - node.sr < view.width &&
       node.sy + node.sr > 0 &&
@@ -834,15 +829,29 @@ function drawBrain(dimmed: boolean): void {
     const y = minY * view.scale + view.oy;
     const width = (maxX - minX) * view.scale;
     const height = (maxY - minY) * view.scale;
+    const drawX = x - width * 0.035;
+    const drawY = y - height * 0.035;
+    const drawW = width * 1.07;
+    const drawH = height * 1.07;
     ctx.save();
-    ctx.globalAlpha = dimmed ? 0.1 : 0.2;
-    ctx.drawImage(
-      brainTint,
-      x - width * 0.035,
-      y - height * 0.035,
-      width * 1.07,
-      height * 1.07,
-    );
+    const centerX = drawX + drawW / 2;
+    const centerY = drawY + drawH / 2;
+    const radius = Math.min(drawW, drawH) * 0.52;
+    const wash = ctx.createRadialGradient(centerX, centerY, radius * 0.08, centerX, centerY, radius);
+    wash.addColorStop(0, "rgba(18, 38, 62, 0.24)");
+    wash.addColorStop(0.68, "rgba(10, 20, 34, 0.1)");
+    wash.addColorStop(1, "rgba(4, 10, 18, 0)");
+    ctx.globalAlpha = dimmed ? 0.5 : 1;
+    ctx.fillStyle = wash;
+    ctx.fillRect(drawX, drawY, drawW, drawH);
+    if (brainGlow) {
+      ctx.globalCompositeOperation = "lighter";
+      ctx.globalAlpha = dimmed ? 0.07 : 0.14;
+      ctx.drawImage(brainGlow, drawX, drawY, drawW, drawH);
+      ctx.globalCompositeOperation = "source-over";
+    }
+    ctx.globalAlpha = dimmed ? 0.18 : 0.28;
+    ctx.drawImage(brainTint, drawX, drawY, drawW, drawH);
     ctx.restore();
     return;
   }
@@ -1030,14 +1039,14 @@ function draw(): void {
   ctx.clearRect(0, 0, view.width, view.height);
   project();
 
-  const hot = state.hovered ?? state.focused;
-  const light = hot ? highlight(hot, !state.hovered) : null;
+  const anchor = expansionAnchor();
+  const light = anchor ? { core: expansionCore(anchor) } : null;
   drawBrain(Boolean(light));
-  // 1 = lit, 0.65 = related, 0 = dimmed to grey.
+  // Every visible note in the expanded neighborhood stays bright; unrelated
+  // notes dim to grey so the hovered note's keys and neighbors stand out.
   const tierOf = (node: GraphNode): number => {
     if (!light) return 1;
-    if (light.core.has(node.id)) return 1;
-    return light.related.has(node.id) ? 0.65 : 0;
+    return light.core.has(node.id) ? 1 : 0;
   };
 
   const anchors = currentBundleAnchors();
@@ -1170,6 +1179,15 @@ function draw(): void {
       ctx.strokeStyle = KEY_SHARED;
       ctx.globalAlpha = 0.5 * tier;
       ctx.lineWidth = 0.7;
+      ctx.beginPath();
+      ctx.arc(node.sx, node.sy, node.sr + 2.6, 0, Math.PI * 2);
+      ctx.stroke();
+    }
+
+    if (light && tier > 0 && node.kind === "conversation" && node !== anchor) {
+      ctx.strokeStyle = "rgba(232, 244, 255, 0.55)";
+      ctx.globalAlpha = 0.55;
+      ctx.lineWidth = 0.9;
       ctx.beginPath();
       ctx.arc(node.sx, node.sy, node.sr + 2.6, 0, Math.PI * 2);
       ctx.stroke();
@@ -1453,7 +1471,7 @@ function drawLabels(
 
   const selected: LabelPlacement[] = [];
   for (const { node, alpha } of named) {
-    if (!light && selected.length >= MAX_LABELS) break;
+    if (!light && selected.length >= REST_LABEL_LIMIT) break;
     const fontSize = node.kind === "conversation" ? 13 : 10;
     ctx.font = node.kind === "conversation" ? `${fontSize}px ${SERIF}` : `${fontSize}px ${MONO}`;
     const widths = node.kind === "conversation" ? [280, 240, 200] : [300, 250, 200];
@@ -2027,6 +2045,20 @@ function closePanel(): void {
 
 function setFocus(node: GraphNode | null): void {
   state.focused = node;
+  if (node?.kind === "conversation") {
+    expansionId = node.id;
+  } else if (node?.kind === "key") {
+    // A key is revealed by one note; keep that note expanded, or fall back to
+    // the first note that mentions the key.
+    if (!expansionAnchor()) {
+      const ref = node.refs.find((id) => drawBudget.has(`c:${id}`));
+      expansionId = ref ? `c:${ref}` : null;
+    }
+  } else if (state.hovered?.kind === "conversation") {
+    expansionId = state.hovered.id;
+  } else if (state.hovered?.kind !== "key") {
+    expansionId = null;
+  }
   // The panel says everything the tooltip would, and the tooltip would sit on
   // top of the ring that marks the clicked node.
   hideTip();
@@ -2283,6 +2315,8 @@ window.addEventListener("mousemove", (event) => {
   if (event.target !== canvas) {
     if (state.hovered) {
       state.hovered = null;
+      if (state.focused?.kind === "conversation") expansionId = state.focused.id;
+      else if (state.focused?.kind !== "key") expansionId = null;
       scheduleRender();
     }
     hideTip();
@@ -2291,6 +2325,12 @@ window.addEventListener("mousemove", (event) => {
   const node = nodeAt(x, y);
   if (node !== state.hovered) {
     state.hovered = node;
+    if (node?.kind === "conversation") {
+      expansionId = node.id;
+    } else if (!node) {
+      if (state.focused?.kind === "conversation") expansionId = state.focused.id;
+      else if (state.focused?.kind !== "key") expansionId = null;
+    }
     canvas.style.cursor = node ? "pointer" : "grab";
     scheduleRender();
   }
