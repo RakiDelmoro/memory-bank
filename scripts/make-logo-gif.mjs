@@ -78,7 +78,7 @@ const convert = spawnSync(
     "-background", "none",
     join(FRAME_DIR, "frame-*.png"),
     "-layers", "OptimizeTransparency",
-    join(ROOT, "assets", "logo.gif"),
+    join(ROOT, "assets", "memory-bank-logo.gif"),
   ],
   { encoding: "utf8" },
 );
@@ -87,4 +87,4 @@ if (convert.status !== 0) {
   process.exit(convert.status ?? 1);
 }
 rmSync(FRAME_DIR, { recursive: true, force: true });
-console.log("wrote assets/logo.gif");
+console.log("wrote assets/memory-bank-logo.gif");

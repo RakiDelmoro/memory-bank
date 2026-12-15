@@ -1,5 +1,5 @@
 <p align="center">
-  <img src="assets/logo.gif" width="480" alt="Animated Memory Bank brain logo">
+  <img src="assets/memory-bank-logo.gif" width="480" alt="Animated Memory Bank brain logo">
 </p>
 
 <h1 align="center">Memory Bank</h1>
