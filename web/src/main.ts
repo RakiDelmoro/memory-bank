@@ -180,6 +180,7 @@ const askForm = $<HTMLFormElement>("ask-form");
 const askInput = $<HTMLTextAreaElement>("ask-input");
 const askSend = $<HTMLButtonElement>("ask-send");
 const askStatus = $<HTMLDivElement>("ask-status");
+const queryHud = $<HTMLDivElement>("query-hud");
 
 let nodes: GraphNode[] = [];
 let nodeById = new Map<string, GraphNode>();
@@ -199,6 +200,21 @@ const state = {
 };
 /** The MD note whose keys and related notes are expanded on hover/focus. */
 let expansionId: string | null = null;
+
+type QueryProgressEvent =
+  | { kind: "checking"; ids: string[] }
+  | { kind: "verifying"; id: string }
+  | { kind: "rejected"; id: string }
+  | { kind: "sources"; ids: string[] };
+
+const queryState = {
+  active: false,
+  phase: "idle" as "idle" | "checking" | "verifying" | "answering" | "done",
+  current: new Set<string>(),
+  visited: new Set<string>(),
+  sources: new Set<string>(),
+  hasSources: false,
+};
 
 let askOpen = false;
 let askBusy = false;
@@ -1040,13 +1056,23 @@ function draw(): void {
   project();
 
   const anchor = expansionAnchor();
-  const light = anchor ? { core: expansionCore(anchor) } : null;
+  const queryLive = queryState.active;
+  const querySourcesLit = !queryLive && queryState.hasSources;
+  const light = queryLive
+    ? { core: queryState.current }
+    : querySourcesLit
+      ? { core: queryState.sources }
+      : anchor
+        ? { core: expansionCore(anchor) }
+        : null;
   drawBrain(Boolean(light));
-  // Every visible note in the expanded neighborhood stays bright; unrelated
-  // notes dim to grey so the hovered note's keys and neighbors stand out.
+  // Query progress and answer sources light only the relevant notes; during a
+  // hover expansion unrelated notes dim to grey.
   const tierOf = (node: GraphNode): number => {
     if (!light) return 1;
-    return light.core.has(node.id) ? 1 : 0;
+    if (light.core.has(node.id)) return 1;
+    if (queryLive && queryState.visited.has(node.id)) return 0.55;
+    return 0;
   };
 
   const anchors = currentBundleAnchors();
@@ -1190,6 +1216,36 @@ function draw(): void {
       ctx.lineWidth = 0.9;
       ctx.beginPath();
       ctx.arc(node.sx, node.sy, node.sr + 2.6, 0, Math.PI * 2);
+      ctx.stroke();
+    }
+
+    const queryCurrent = queryLive && queryState.current.has(node.id);
+    const queryVisited =
+      queryLive && !queryCurrent && queryState.visited.has(node.id);
+    const querySource = querySourcesLit && queryState.sources.has(node.id);
+    if (queryCurrent || querySource) {
+      const glow = glowFor(starColor(node));
+      const glowRadius = Math.max(28, node.sr * 6);
+      ctx.globalAlpha = 0.42;
+      ctx.drawImage(
+        glow,
+        node.sx - glowRadius,
+        node.sy - glowRadius,
+        glowRadius * 2,
+        glowRadius * 2,
+      );
+      ctx.globalAlpha = 1;
+      ctx.strokeStyle = "#e8f4ff";
+      ctx.lineWidth = 1.6;
+      ctx.beginPath();
+      ctx.arc(node.sx, node.sy, node.sr + 7, 0, Math.PI * 2);
+      ctx.stroke();
+    } else if (queryVisited) {
+      ctx.strokeStyle = "#5fe6ff";
+      ctx.globalAlpha = 0.5;
+      ctx.lineWidth = 0.9;
+      ctx.beginPath();
+      ctx.arc(node.sx, node.sy, node.sr + 4, 0, Math.PI * 2);
       ctx.stroke();
     }
 
@@ -1693,6 +1749,13 @@ type DebugSnapshot = {
     defaultVisible: boolean;
     points: Array<{ x: number; y: number }>;
   }>;
+  query: {
+    active: boolean;
+    phase: string;
+    current: string[];
+    visited: string[];
+    sources: string[];
+  };
 };
 
 function brainDebug(): DebugSnapshot {
@@ -1704,6 +1767,13 @@ function brainDebug(): DebugSnapshot {
     width: view.width,
     height: view.height,
     scale: view.scale,
+    query: {
+      active: queryState.active,
+      phase: queryState.phase,
+      current: [...queryState.current],
+      visited: [...queryState.visited],
+      sources: [...queryState.sources],
+    },
     nodes: nodes
       .filter((node) => node.visible)
       .map((node) => ({
@@ -1819,6 +1889,8 @@ function hideTip(): void {
 /* ---------- panel ---------- */
 
 function openPanel(node: GraphNode): void {
+  panel.classList.remove("answer-mode");
+  backdrop.classList.remove("answer-mode");
   panel.style.setProperty(
     "--panel-accent",
     node.kind === "key" ? (node.refs.length >= 2 ? KEY_SHARED : "#8294a8") : clusterColor(node.cluster),
@@ -2036,14 +2108,26 @@ function renderConversation(row: Conversation, node: GraphNode): void {
 }
 
 function closePanel(): void {
-  panel.classList.remove("open");
-  backdrop.classList.remove("open");
+  panel.classList.remove("open", "answer-mode");
+  backdrop.classList.remove("open", "answer-mode");
   backdrop.setAttribute("aria-hidden", "true");
   document.body.classList.remove("panel-open");
   panel.setAttribute("aria-hidden", "true");
+  if (!queryState.active) clearQueryHighlight();
+}
+
+function clearQueryHighlight(): void {
+  queryState.current.clear();
+  queryState.visited.clear();
+  queryState.sources.clear();
+  queryState.hasSources = false;
+  queryState.phase = "idle";
+  labelCache = null;
+  scheduleRender();
 }
 
 function setFocus(node: GraphNode | null): void {
+  if (!queryState.active) clearQueryHighlight();
   state.focused = node;
   if (node?.kind === "conversation") {
     expansionId = node.id;
@@ -2086,7 +2170,7 @@ function openAsk(): void {
   }, 180);
 }
 
-function closeAsk(): void {
+function closeAsk(restoreFocus = true): void {
   if (!askOpen) return;
   askOpen = false;
   askPanel.classList.remove("open");
@@ -2095,119 +2179,182 @@ function closeAsk(): void {
   askScrim.setAttribute("aria-hidden", "true");
   askLaunch.classList.remove("open");
   askLaunch.setAttribute("aria-expanded", "false");
-  askLaunch.focus({ preventScroll: true });
+  if (restoreFocus) askLaunch.focus({ preventScroll: true });
 }
 
-function scrollAsk(): void {
-  askLog.scrollTop = askLog.scrollHeight;
+function showQueryHud(message: string, error = false): void {
+  queryHud.textContent = message;
+  queryHud.classList.toggle("error", error);
+  queryHud.classList.add("show");
+  askStatus.textContent = message;
 }
 
-function appendAskCopy(role: "user" | "assistant", text: string, error = false): HTMLElement {
-  const copy = el("div", {
-    class: `ask-copy${error ? " ask-error" : ""}`,
-    text,
-  });
-  const message = el(
-    "div",
-    { class: `ask-message ask-${role}` },
-    role === "assistant"
-      ? el("div", { class: "ask-speaker", text: "memory bank" })
-      : null,
-    copy,
+function hideQueryHud(): void {
+  queryHud.classList.remove("show", "error");
+}
+
+function beginQueryState(): void {
+  queryState.active = true;
+  queryState.phase = "checking";
+  queryState.current.clear();
+  queryState.visited.clear();
+  queryState.sources.clear();
+  queryState.hasSources = false;
+  labelCache = null;
+  scheduleRender();
+}
+
+function applyQueryProgress(event: QueryProgressEvent): void {
+  if (!queryState.active) return;
+  const toId = (id: string): string => (id.startsWith("c:") ? id : `c:${id}`);
+  const titleOf = (id: string): string => nodeById.get(toId(id))?.label ?? id;
+  if (event.kind === "checking") {
+    queryState.phase = "checking";
+    queryState.current = new Set(
+      event.ids
+        .map(toId)
+        .filter((id) => nodeById.get(id)?.kind === "conversation"),
+    );
+    for (const id of queryState.current) queryState.visited.add(id);
+    const count = queryState.current.size;
+    showQueryHud(
+      count === 1
+        ? `Checking “${titleOf(event.ids[0] ?? "")}”…`
+        : count > 1
+          ? `Checking ${count} notes…`
+          : "Walking the memory-bank tree…",
+    );
+  } else if (event.kind === "verifying") {
+    queryState.phase = "verifying";
+    const id = toId(event.id);
+    queryState.current = new Set([id]);
+    queryState.visited.add(id);
+    showQueryHud(`Verifying “${titleOf(event.id)}”…`);
+  } else if (event.kind === "rejected") {
+    queryState.current.delete(toId(event.id));
+    showQueryHud(`Rejected “${titleOf(event.id)}” · continuing…`);
+  } else if (event.kind === "sources") {
+    queryState.phase = "answering";
+    queryState.current = new Set(
+      event.ids.map(toId).filter((id) => nodeById.has(id)),
+    );
+    for (const id of queryState.current) queryState.visited.add(id);
+    const count = queryState.current.size;
+    showQueryHud(
+      count
+        ? `Writing answer from ${count} source${count === 1 ? "" : "s"}…`
+        : "Writing answer…",
+    );
+  }
+  labelCache = null;
+  scheduleRender();
+}
+
+function applyQueryResult(result: AskResult): void {
+  queryState.active = false;
+  queryState.phase = "done";
+  queryState.current.clear();
+  queryState.visited.clear();
+  queryState.sources = new Set(
+    result.sessions
+      .map((id) => (id.startsWith("c:") ? id : `c:${id}`))
+      .filter((id) => nodeById.has(id)),
   );
-  askLog.append(message);
-  askLog.classList.add("has-messages");
-  scrollAsk();
-  return message;
+  queryState.hasSources = queryState.sources.size > 0;
+  labelCache = null;
+  scheduleRender();
 }
 
-function appendAskThinking(): HTMLElement {
-  const message = el(
-    "div",
-    { class: "ask-message ask-assistant" },
-    el("div", { class: "ask-speaker", text: "memory bank" }),
-    el(
-      "div",
-      { class: "ask-thinking" },
-      el("span", { class: "dot" }),
-      el("span", { class: "dot" }),
-      el("span", { class: "dot" }),
-      el("span", { class: "ask-thinking-label", text: "walking the tree…" }),
-    ),
-  );
-  askLog.append(message);
-  askLog.classList.add("has-messages");
-  scrollAsk();
-  return message;
-}
-
-function appendAskAnswer(result: AskResult): void {
-  const message = el(
-    "div",
-    { class: "ask-message ask-assistant" },
-    el("div", { class: "ask-speaker", text: "memory bank" }),
-    el("div", { class: "ask-copy", text: result.answer || "No answer returned." }),
-  );
-  const sources = result.sessions.map((id, index) => {
+function openAnswerPanel(
+  question: string,
+  body: string,
+  sessions: string[],
+  failed = false,
+): void {
+  state.focused = null;
+  expansionId = null;
+  panel.classList.add("answer-mode");
+  backdrop.classList.add("answer-mode");
+  const sourceButtons = sessions.map((id, index) => {
     const node = nodeById.get(`c:${id}`);
     const title = node?.label ?? id;
     const meta = node
       ? `${node.started_at ? node.started_at.slice(0, 16).replace("T", " ") : "?"} · ${fmtDuration(node.duration_s)}`
       : "source conversation";
     const content = [
-      el("span", { class: "ask-source-index", text: `[${index + 1}]` }),
+      el("span", { class: "answer-source-index", text: `[${index + 1}]` }),
       el(
         "span",
-        { class: "ask-source-copy" },
-        el("span", { class: "ask-source-title", text: title }),
-        el("span", { class: "ask-source-meta", text: meta }),
+        { class: "answer-source-copy" },
+        el("span", { class: "answer-source-title", text: title }),
+        el("span", { class: "answer-source-meta", text: meta }),
       ),
     ];
-    if (!node) return el("div", { class: "ask-source" }, ...content);
-    const target = node;
+    if (!node) return el("div", { class: "answer-source" }, ...content);
     return el(
       "button",
       {
         type: "button",
-        class: "ask-source",
-        onclick: () => {
-          closeAsk();
-          setFocus(target);
-        },
+        class: "answer-source",
+        onclick: () => setFocus(node),
       },
       ...content,
     );
   });
-  if (sources.length) {
-    message.append(
-      el(
-        "div",
-        { class: "ask-sources" },
-        el("div", { class: "ask-sources-label", text: "sources" }),
-        ...sources,
-      ),
-    );
-  }
-  askLog.append(message);
-  const top =
-    message.getBoundingClientRect().top -
-    askLog.getBoundingClientRect().top +
-    askLog.scrollTop;
-  askLog.scrollTop = Math.max(0, top - 8);
+  const parts: Array<HTMLElement | null> = [
+    el(
+      "div",
+      {},
+      el("div", {
+        class: "eyebrow",
+        text: failed ? "query failed" : `memory bank answer · ${question}`,
+      }),
+      el("h2", { text: question }),
+    ),
+    el("div", {
+      class: failed ? "answer-body ask-error" : "answer-body",
+      text: body || "No answer returned.",
+    }),
+    sourceButtons.length
+      ? el(
+          "div",
+          { class: "answer-sources" },
+          el("div", {
+            class: "answer-sources-label",
+            text: `sources · ${sourceButtons.length}`,
+          }),
+          el("div", { class: "answer-sources-list" }, ...sourceButtons),
+        )
+      : null,
+  ];
+  panelBody.replaceChildren(
+    ...parts.filter((part): part is HTMLElement => part !== null),
+  );
+  panel.classList.add("open");
+  backdrop.classList.add("open");
+  backdrop.setAttribute("aria-hidden", "false");
+  document.body.classList.add("panel-open");
+  panel.setAttribute("aria-hidden", "false");
+  panel.scrollTop = 0;
+  scheduleRender();
 }
 
 async function sendAsk(query: string): Promise<void> {
   const text = query.trim();
   if (!text || askBusy) return;
   askBusy = true;
-  askPanel.classList.add("busy");
   askInput.disabled = true;
   askSend.disabled = true;
-  askStatus.textContent = "walking the tree · verifying transcripts";
-  appendAskCopy("user", text);
-  const thinking = appendAskThinking();
-  const thinkingLabel = thinking.querySelector<HTMLSpanElement>(".ask-thinking-label");
+  closeAsk(false);
+  setFocus(null);
+  state.hovered = null;
+  expansionId = null;
+  hideTip();
+  beginQueryState();
+  showQueryHud("Walking the memory-bank tree…");
+
   let settled = false;
+  let hasProgress = false;
   let pollTimer = 0;
   const applyModelStatus = (status: {
     state?: string;
@@ -2215,17 +2362,13 @@ async function sendAsk(query: string): Promise<void> {
   }): void => {
     if (settled) return;
     if (status.preempted === "asr") {
-      askStatus.textContent = "pausing transcription · loading language model first…";
-      if (thinkingLabel) thinkingLabel.textContent = "loading language model…";
+      showQueryHud("Pausing transcription — loading language model first…");
     } else if (status.preempted === "background-llm") {
-      askStatus.textContent = "pausing background indexing · loading language model first…";
-      if (thinkingLabel) thinkingLabel.textContent = "loading language model…";
+      showQueryHud("Pausing background indexing — loading language model first…");
     } else if (status.state === "loading_llm") {
-      askStatus.textContent = "loading language model (first query can take a few minutes)…";
-      if (thinkingLabel) thinkingLabel.textContent = "loading language model…";
-    } else if (status.state === "llm") {
-      askStatus.textContent = "walking the tree · verifying transcripts";
-      if (thinkingLabel) thinkingLabel.textContent = "walking the tree…";
+      showQueryHud("Loading language model (first query can take a few minutes)…");
+    } else if (status.state === "llm" && !hasProgress) {
+      showQueryHud("Walking the memory-bank tree…");
     }
   };
   const pollModelStatus = async (): Promise<void> => {
@@ -2239,43 +2382,91 @@ async function sendAsk(query: string): Promise<void> {
     if (!settled) pollTimer = window.setTimeout(() => void pollModelStatus(), 500);
   };
   void pollModelStatus();
+
   try {
-    const response = await fetch("/api/ask", {
+    const response = await fetch("/api/ask/stream", {
       method: "POST",
       headers: { "content-type": "application/json" },
       body: JSON.stringify({ query: text }),
     });
-    const payload = (await response.json()) as Partial<AskResult> & {
-      error?: string;
-      detail?: string;
-    };
-    if (!response.ok) {
+    if (!response.ok || !response.body) {
+      const payload = (await response.json().catch(() => ({}))) as {
+        error?: string;
+        detail?: string;
+      };
       throw new Error(payload.detail ?? payload.error ?? `HTTP ${response.status}`);
     }
-    thinking.remove();
-    const result = payload as AskResult;
-    appendAskAnswer(result);
-    askStatus.textContent = result.exhausted
-      ? `no verified transcript · ${result.considered.length} nodes considered`
-      : `${result.sessions.length} source${result.sessions.length === 1 ? "" : "s"} · ` +
-        `${result.considered.length} nodes considered`;
+    const reader = response.body.getReader();
+    const decoder = new TextDecoder();
+    const outcome: { result: AskResult | null; error: string } = {
+      result: null,
+      error: "",
+    };
+    const handleLine = (line: string): void => {
+      if (!line) return;
+      let message: {
+        type?: string;
+        event?: QueryProgressEvent;
+        result?: AskResult;
+        detail?: string;
+      };
+      try {
+        message = JSON.parse(line) as typeof message;
+      } catch {
+        return;
+      }
+      if (message.type === "progress" && message.event) {
+        hasProgress = true;
+        applyQueryProgress(message.event);
+      } else if (message.type === "result" && message.result) {
+        outcome.result = message.result;
+      } else if (message.type === "error") {
+        outcome.error = message.detail ?? "ask failed";
+      }
+    };
+    let buffer = "";
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      buffer += decoder.decode(value, { stream: true });
+      let newline = buffer.indexOf("\n");
+      while (newline >= 0) {
+        handleLine(buffer.slice(0, newline).trim());
+        buffer = buffer.slice(newline + 1);
+        newline = buffer.indexOf("\n");
+      }
+    }
+    buffer += decoder.decode();
+    if (buffer.trim()) handleLine(buffer.trim());
+    if (outcome.error) throw new Error(outcome.error);
+    const result = outcome.result;
+    if (!result) throw new Error("query ended without an answer");
+    applyQueryResult(result);
+    hideQueryHud();
+    openAnswerPanel(text, result.answer || "No answer returned.", result.sessions);
   } catch (error) {
-    thinking.remove();
-    appendAskCopy(
-      "assistant",
-      `I couldn’t reach the memory tree: ${String(error)}`,
+    queryState.active = false;
+    queryState.phase = "idle";
+    queryState.current.clear();
+    queryState.visited.clear();
+    queryState.sources.clear();
+    queryState.hasSources = false;
+    labelCache = null;
+    scheduleRender();
+    hideQueryHud();
+    openAnswerPanel(
+      text,
+      `I couldn’t reach the memory tree: ${error instanceof Error ? error.message : String(error)}`,
+      [],
       true,
     );
-    askStatus.textContent = "ask failed";
   } finally {
     settled = true;
     clearTimeout(pollTimer);
     askBusy = false;
-    askPanel.classList.remove("busy");
     askInput.disabled = false;
     askSend.disabled = false;
     askInput.style.height = "";
-    if (askOpen) askInput.focus({ preventScroll: true });
   }
 }
 
@@ -2399,11 +2590,12 @@ $("panel-close").addEventListener("click", () => setFocus(null));
 backdrop.addEventListener("click", () => setFocus(null));
 
 askLaunch.addEventListener("click", () => {
+  if (askBusy) return;
   if (askOpen) closeAsk();
   else openAsk();
 });
-askClose.addEventListener("click", closeAsk);
-askScrim.addEventListener("click", closeAsk);
+askClose.addEventListener("click", () => closeAsk());
+askScrim.addEventListener("click", () => closeAsk());
 askForm.addEventListener("submit", (event) => {
   event.preventDefault();
   if (askBusy) return;
@@ -2411,7 +2603,6 @@ askForm.addEventListener("submit", (event) => {
   if (!query) return;
   askInput.value = "";
   askInput.style.height = "";
-  openAsk();
   void sendAsk(query);
 });
 askInput.addEventListener("keydown", (event) => {
@@ -2432,7 +2623,7 @@ for (const button of document.querySelectorAll<HTMLButtonElement>(
 
 window.addEventListener("keydown", (event) => {
   if (event.key !== "Escape") return;
-  if (state.focused) {
+  if (state.focused || (panel.classList.contains("open") && panel.classList.contains("answer-mode"))) {
     setFocus(null);
     return;
   }

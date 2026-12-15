@@ -6,7 +6,7 @@ import { InferenceUnavailableError } from "./inference.ts";
 import * as knowledgeBase from "./knowledge-base.ts";
 import { logger } from "./log.ts";
 import { neuralMap } from "./neural.ts";
-import { askTree, type Navigator } from "./tree.ts";
+import { askTree, type Navigator, type QueryProgress } from "./tree.ts";
 import type { AskResult, NeuralData } from "./types.ts";
 
 const log = logger("api");
@@ -68,7 +68,10 @@ export class SearchService {
     return { ok: false, state: "unavailable" };
   }
 
-  async answer(payload: Record<string, unknown>): Promise<AskResult> {
+  async answer(
+    payload: Record<string, unknown>,
+    onProgress?: (event: QueryProgress) => void,
+  ): Promise<AskResult> {
     const query = stringField(payload, "query").trim();
     if (!query) {
       return {
@@ -89,6 +92,7 @@ export class SearchService {
     const result = await askTree(query, {
       root: this.knowledgeBaseDir,
       navigator: this.navigator,
+      onProgress,
     });
     return {
       answer: result.answer,
@@ -212,6 +216,37 @@ export function startServer(service: SearchService): WebServer {
         }
         if (url.pathname === "/api/ask" && request.method === "POST") {
           return json(await service.answer(await parseBody(request)));
+        }
+        if (url.pathname === "/api/ask/stream" && request.method === "POST") {
+          const payload = await parseBody(request);
+          const encoder = new TextEncoder();
+          const stream = new ReadableStream<Uint8Array>({
+            async start(controller) {
+              const send = (value: unknown): void => {
+                controller.enqueue(encoder.encode(`${JSON.stringify(value)}\n`));
+              };
+              try {
+                const result = await service.answer(payload, (event) => {
+                  send({ type: "progress", event });
+                });
+                send({ type: "result", result });
+              } catch (error) {
+                log.error("ask stream failed", error);
+                send({
+                  type: "error",
+                  detail: error instanceof Error ? error.message : String(error),
+                });
+              } finally {
+                controller.close();
+              }
+            },
+          });
+          return new Response(stream, {
+            headers: {
+              "content-type": "application/x-ndjson; charset=utf-8",
+              "cache-control": "no-store",
+            },
+          });
         }
         if (url.pathname === "/api/model-status" && request.method === "GET") {
           return json(await service.modelStatus());

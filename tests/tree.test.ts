@@ -4,7 +4,13 @@ import { join } from "node:path";
 import { afterEach, describe, expect, test } from "bun:test";
 
 import * as knowledgeBase from "../src/knowledge-base.ts";
-import { buildTree, formatNodes } from "../src/tree.ts";
+import {
+  askTree,
+  buildTree,
+  formatNodes,
+  type Navigator,
+  type QueryProgress,
+} from "../src/tree.ts";
 import type { Entry } from "../src/types.ts";
 
 const roots: string[] = [];
@@ -72,6 +78,43 @@ describe("tree index cards", () => {
     expect(formatNodes([day])).toContain(
       "summary: Septic tank at 1.8m above water table",
     );
+  });
+
+  test("emits checking, verifying, and source progress events", async () => {
+    const root = tempRoot();
+    knowledgeBase.write(root, entry());
+    const events: QueryProgress[] = [];
+    const navigator: Navigator = {
+      choose: async (_question, nodes, limit) =>
+        nodes.slice(0, limit).map((node) => ({ id: node.id, reason: "test" })),
+      verify: async () => ({ answers: true, reason: "test" }),
+      answer: async () => "answer",
+    };
+    const result = await askTree("septic tank", {
+      root,
+      navigator,
+      onProgress: (event) => events.push(event),
+    });
+    expect(result.hits).toHaveLength(1);
+    expect(
+      events.some(
+        (event) =>
+          event.kind === "checking" &&
+          event.ids.includes("20261212-055739-rep01"),
+      ),
+    ).toBe(true);
+    expect(
+      events.some(
+        (event) =>
+          event.kind === "verifying" && event.id === "20261212-055739-rep01",
+      ),
+    ).toBe(true);
+    expect(
+      events.some(
+        (event) =>
+          event.kind === "sources" && event.ids.includes("20261212-055739-rep01"),
+      ),
+    ).toBe(true);
   });
 
   test("falls back to the summary for entries without an index card", () => {

@@ -277,6 +277,12 @@ export function estimateTokens(nodes: TreeNode[]): number {
   return Math.ceil(chars / 4);
 }
 
+export type QueryProgress =
+  | { kind: "checking"; ids: string[] }
+  | { kind: "verifying"; id: string }
+  | { kind: "rejected"; id: string }
+  | { kind: "sources"; ids: string[] };
+
 export interface NavigateOptions {
   /** Candidates kept per level. */
   beam?: number;
@@ -285,6 +291,7 @@ export interface NavigateOptions {
   /** Times navigation may back up a level after a rejected leaf. */
   maxBacktracks?: number;
   prune?: PrunePolicy;
+  onProgress?: (event: QueryProgress) => void;
 }
 
 /**
@@ -321,6 +328,22 @@ export async function navigate(
     return { hits, considered: [], rejected, backtracks, exhausted: true };
   }
 
+  const descendantLeaves = (id: string): string[] => {
+    const node = nodes.get(id);
+    if (!node) return [];
+    if (!node.children.length) return [id];
+    const out: string[] = [];
+    const stack = [...node.children];
+    while (stack.length) {
+      const childId = stack.pop()!;
+      const child = nodes.get(childId);
+      if (!child) continue;
+      if (child.children.length) stack.push(...child.children);
+      else out.push(child.id);
+    }
+    return out;
+  };
+
   // Frontier of nodes to expand, each with the route that reached it.
   let frontier: Array<{ id: string; route: TreePath }> = [
     { id: "root", route: { path: [], reasons: [] } },
@@ -344,6 +367,12 @@ export async function navigate(
       .map((candidate) => nodes.get(candidate.id))
       .filter((node): node is TreeNode => node !== undefined);
     for (const node of candidateNodes) considered.add(node.id);
+    options.onProgress?.({
+      kind: "checking",
+      ids: [
+        ...new Set(candidateNodes.flatMap((node) => descendantLeaves(node.id))),
+      ],
+    });
 
     const chosen = await navigator.choose(
       question,
@@ -386,8 +415,10 @@ export async function navigate(
     const found = knowledgeBase.find(root, leaf.id);
     if (!found) continue;
     const entry = knowledgeBase.read(found);
+    options.onProgress?.({ kind: "verifying", id: leaf.id });
     const verdict = await navigator.verify(question, entry.transcript);
     if (!verdict.answers) {
+      options.onProgress?.({ kind: "rejected", id: leaf.id });
       rejected.push({ id: leaf.id, reason: verdict.reason });
       backtracks += 1;
       if (backtracks > maxBacktracks) break;
@@ -436,6 +467,7 @@ export interface TreeServiceOptions {
   root?: string;
   navigator: Navigator;
   navigate?: NavigateOptions;
+  onProgress?: (event: QueryProgress) => void;
 }
 
 /** Query entry point: navigate, verify, then answer from what survived. */
@@ -444,7 +476,10 @@ export async function askTree(
   options: TreeServiceOptions,
 ): Promise<TreeAnswer> {
   const root = options.root ?? config.knowledgeBaseDir;
-  const result = await navigate(root, question, options.navigator, options.navigate);
+  const result = await navigate(root, question, options.navigator, {
+    ...options.navigate,
+    onProgress: options.onProgress,
+  });
   if (!result.hits.length) {
     log.info(`tree: no leaf answered "${question}" (${result.considered.length} nodes considered)`);
     return {
@@ -456,6 +491,10 @@ export async function askTree(
       exhausted: true,
     };
   }
+  options.onProgress?.({
+    kind: "sources",
+    ids: result.hits.map((hit) => hit.id),
+  });
   const answer = await options.navigator.answer(question, result.hits);
   return {
     answer,
