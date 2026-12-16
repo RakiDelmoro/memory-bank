@@ -41,7 +41,7 @@ const W = ${LOGICAL};
 const LOOP = ${LOOP_MS};
 const TAU = Math.PI * 2;
 const ICE = [226, 251, 255];
-const PALETTE = [[94, 230, 168], [255, 107, 122], [245, 215, 110]];
+const PALETTE = [[0, 232, 130], [255, 55, 95], [255, 196, 32]];
 
 const canvas = document.getElementById("c");
 const ctx = canvas.getContext("2d");
@@ -64,9 +64,9 @@ function buildBrain() {
     const alpha = data[i + 3] / 255;
     const luminance = (data[i] + data[i + 1] + data[i + 2]) / 3;
     const ink = Math.max(0, 1 - luminance / 255);
-    data[i] = 95;
-    data[i + 1] = 230;
-    data[i + 2] = 255;
+    data[i] = 63;
+    data[i + 1] = 214;
+    data[i + 2] = 242;
     data[i + 3] = Math.round(255 * alpha * ink * 0.95);
   }
   target.putImageData(image, 0, 0);
@@ -197,24 +197,9 @@ function fireAmount(phase, t) {
   return Math.max(0, 1 - tail / 1150) ** 2.2;
 }
 
-function drawBackground() {
-  ctx.save();
-  ctx.beginPath();
-  ctx.roundRect(0, 0, W, W, 34);
-  ctx.clip();
-  ctx.fillStyle = "#07111c";
-  ctx.fillRect(0, 0, W, W);
-  ctx.restore();
-}
-
 function drawBrain() {
   ctx.save();
-  ctx.globalCompositeOperation = "lighter";
-  ctx.globalAlpha = 0.35;
-  ctx.drawImage(brainGlow, 0, 0, W, W);
-  ctx.restore();
-  ctx.save();
-  ctx.globalAlpha = 0.56;
+  ctx.globalAlpha = 0.9;
   ctx.drawImage(brainTint, 0, 0, W, W);
   ctx.restore();
 }
@@ -228,9 +213,13 @@ function drawEdges(t) {
     const progress = mod(t - edge.start, LOOP) / edge.travel;
     const active = progress >= 0 && progress <= 1;
     const glow = active ? Math.sin(progress * Math.PI) : 0;
-    const edgeColor = mix(edge.from.color, edge.to.color, 0.5);
-    ctx.strokeStyle = rgba(edgeColor, 0.3 + glow * 0.28);
-    ctx.lineWidth = 1.6 + glow * 0.55;
+    const edgeFrom = mix(edge.from.color, ICE, 0.12);
+    const edgeTo = mix(edge.to.color, ICE, 0.12);
+    const edgeGrad = ctx.createLinearGradient(edge.a.x, edge.a.y, edge.b.x, edge.b.y);
+    edgeGrad.addColorStop(0, rgba(edgeFrom, 0.96));
+    edgeGrad.addColorStop(1, rgba(edgeTo, 0.96));
+    ctx.strokeStyle = edgeGrad;
+    ctx.lineWidth = 1.8 + glow * 0.6;
     ctx.stroke();
 
     if (!active) continue;
@@ -241,23 +230,23 @@ function drawEdges(t) {
     const p0 = Math.max(0, p - trail);
     const a0 = pointOn(edge, p0);
     const a1 = pointOn(edge, p);
-    const headColor = mix(edge.to.color, ICE, 0.55);
+    const headColor = mix(edge.to.color, ICE, 0.3);
     const grad = ctx.createLinearGradient(a0.x, a0.y, a1.x, a1.y);
     grad.addColorStop(0, rgba(edge.from.color, 0));
-    grad.addColorStop(0.55, rgba(mix(edge.from.color, edge.to.color, 0.6), 0.55 * travelAlpha));
-    grad.addColorStop(1, rgba(headColor, 0.95 * travelAlpha));
+    grad.addColorStop(0.5, rgba(mix(edge.from.color, edge.to.color, 0.5), 0.75 * travelAlpha + 0.2));
+    grad.addColorStop(1, rgba(headColor, 1));
     ctx.beginPath();
     ctx.moveTo(a0.x, a0.y);
     ctx.lineTo(a1.x, a1.y);
     ctx.strokeStyle = grad;
-    ctx.lineWidth = 3;
+    ctx.lineWidth = 3.2;
     ctx.stroke();
 
     ctx.save();
     ctx.globalCompositeOperation = "lighter";
     const halo = ctx.createRadialGradient(a1.x, a1.y, 0, a1.x, a1.y, 13);
-    halo.addColorStop(0, rgba(headColor, 0.85 * travelAlpha));
-    halo.addColorStop(0.4, rgba(edge.to.color, 0.45 * travelAlpha));
+    halo.addColorStop(0, rgba(headColor, 0.95));
+    halo.addColorStop(0.45, rgba(edge.to.color, 0.7 * travelAlpha));
     halo.addColorStop(1, rgba(edge.to.color, 0));
     ctx.fillStyle = halo;
     ctx.beginPath();
@@ -276,15 +265,15 @@ function drawNeurons(t) {
     const r = node.radius * (1 + fire * 0.45);
 
     const color = node.color;
-    const bright = mix(color, ICE, 0.35 + fire * 0.55);
+    const bright = mix(color, ICE, 0.12 + fire * 0.45);
 
     // Soft colored halo.
     ctx.save();
     ctx.globalCompositeOperation = "lighter";
     const haloR = r + 11 + fire * 19;
     const halo = ctx.createRadialGradient(node.x, node.y, 0, node.x, node.y, haloR);
-    halo.addColorStop(0, rgba(bright, 0.42 + fire * 0.53));
-    halo.addColorStop(0.34, rgba(color, 0.26 + fire * 0.45));
+    halo.addColorStop(0, rgba(bright, 0.9 + fire * 0.1));
+    halo.addColorStop(0.4, rgba(color, 0.62 + fire * 0.38));
     halo.addColorStop(1, rgba(color, 0));
     ctx.fillStyle = halo;
     ctx.beginPath();
@@ -297,16 +286,16 @@ function drawNeurons(t) {
       const ringR = r + 4 + ringT * 24;
       ctx.beginPath();
       ctx.arc(node.x, node.y, ringR, 0, TAU);
-      ctx.strokeStyle = rgba(mix(color, ICE, 0.25), (1 - ringT) ** 2 * (0.8 + fire * 0.15));
-      ctx.lineWidth = 2;
+      ctx.strokeStyle = rgba(mix(color, ICE, 0.15), (1 - ringT) * (0.96 + fire * 0.04));
+      ctx.lineWidth = 2.2;
       ctx.stroke();
     }
 
     // Firing flare: short rays while the neuron peaks.
     if (fire > 0.06) {
-      const spark = mix(color, ICE, 0.4);
-      ctx.strokeStyle = rgba(spark, Math.min(1, fire * 1.2) * 0.75);
-      ctx.lineWidth = 1.5;
+      const spark = mix(color, ICE, 0.25);
+      ctx.strokeStyle = rgba(spark, Math.min(1, fire * 1.6) * 0.95);
+      ctx.lineWidth = 1.7;
       for (let ray = 0; ray < 4; ray += 1) {
         const angle = Math.PI / 4 + (ray * Math.PI) / 2;
         const inner = r + 2.5;
@@ -321,10 +310,10 @@ function drawNeurons(t) {
     // Core: colored at rest, white-hot when firing.
     ctx.beginPath();
     ctx.arc(node.x, node.y, r, 0, TAU);
-    ctx.fillStyle = rgba(bright, 0.9 + fire * 0.1 + breathe * 0.03);
+    ctx.fillStyle = rgba(bright, 1);
     ctx.fill();
-    ctx.strokeStyle = rgba(mix(color, ICE, 0.2 + fire * 0.6), 0.88);
-    ctx.lineWidth = 1.5;
+    ctx.strokeStyle = rgba(mix(color, ICE, 0.1 + fire * 0.5), 1);
+    ctx.lineWidth = 1.6;
     ctx.stroke();
   }
 }
@@ -333,8 +322,7 @@ window.drawFrame = (t) => {
   const k = SIZE / W;
   ctx.setTransform(k, 0, 0, k, 0, 0);
   ctx.clearRect(0, 0, W, W);
-  drawBackground();
-  // Fit the brain and its network inside the card so nothing is clipped.
+  // Fit the brain and its network inside the frame so nothing is clipped.
   const fit = 0.9;
   ctx.setTransform(
     k * fit, 0, 0, k * fit,
@@ -382,7 +370,7 @@ const convert = spawnSync(
     "-background", "none",
     join(FRAME_DIR, "frame-*.png"),
     "-dither", "None",
-    "-colors", "64",
+    "-colors", "96",
     "-layers", "OptimizeTransparency",
     "-strip",
     join(ROOT, "assets", "memory-bank-brain-neurons.gif"),
