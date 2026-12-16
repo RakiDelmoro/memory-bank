@@ -1476,7 +1476,7 @@ function draw(): void {
       ctx.stroke();
     }
 
-    if (light && tier > 0 && node.kind === "conversation" && node !== anchor) {
+    if (light && !queryLive && tier > 0 && node.kind === "conversation" && node !== anchor) {
       ctx.strokeStyle = "rgba(232, 244, 255, 0.55)";
       ctx.globalAlpha = 0.55;
       ctx.lineWidth = 0.9;
@@ -1493,21 +1493,11 @@ function draw(): void {
       ? 1
       : 0.72 + 0.28 * Math.sin(time * 5.2 + node.phase);
     if (queryCurrent || querySource) {
-      if (queryCurrent) {
-        for (const offset of [0, 0.5]) {
-          const wave = REDUCED_MOTION ? 0.35 : (time * 0.9 + node.phase + offset) % 1;
-          ctx.strokeStyle = starColor(node);
-          ctx.globalAlpha = (1 - wave) * 0.55;
-          ctx.lineWidth = 1.1;
-          ctx.beginPath();
-          ctx.arc(node.sx, node.sy, node.sr + 6 + wave * 21, 0, Math.PI * 2);
-          ctx.stroke();
-        }
-        ctx.globalAlpha = 1;
-      }
-      const glow = glowFor(starColor(node));
-      const glowRadius = Math.max(28, node.sr * 6) * (0.9 + 0.2 * pulse);
-      ctx.globalAlpha = querySource ? 0.5 : 0.34 + 0.2 * pulse;
+      const color = starColor(node);
+      const glow = glowFor(color);
+      const glowRadius =
+        Math.max(28, node.sr * 6) * (0.85 + 0.3 * pulse) * (querySource ? 0.9 : 1.1);
+      ctx.globalAlpha = querySource ? 0.45 + 0.2 * pulse : 0.3 + 0.35 * pulse;
       ctx.drawImage(
         glow,
         node.sx - glowRadius,
@@ -1515,43 +1505,12 @@ function draw(): void {
         glowRadius * 2,
         glowRadius * 2,
       );
-      ctx.globalAlpha = 1;
-      ctx.strokeStyle = "#e8f4ff";
-      ctx.lineWidth = querySource ? 1.8 : 1.3 + 0.5 * pulse;
+      ctx.globalAlpha = 0.35 + 0.35 * pulse;
+      ctx.fillStyle = "#f2fbff";
       ctx.beginPath();
-      ctx.arc(node.sx, node.sy, node.sr + 7 + (queryCurrent ? pulse * 1.8 : 0), 0, Math.PI * 2);
-      ctx.stroke();
-      if (queryCurrent && queryState.phase === "verifying") {
-        // Focus reticle around the note currently being verified.
-        ctx.strokeStyle = "#f2c46d";
-        ctx.lineWidth = 1.1;
-        ctx.save();
-        ctx.setLineDash([3, 5]);
-        ctx.lineDashOffset = REDUCED_MOTION ? 0 : -time * 18;
-        ctx.beginPath();
-        ctx.arc(node.sx, node.sy, node.sr + 12 + pulse * 2, 0, Math.PI * 2);
-        ctx.stroke();
-        ctx.restore();
-        const reach = node.sr + 16 + pulse * 2;
-        ctx.beginPath();
-        for (const angle of [0, Math.PI / 2, Math.PI, (3 * Math.PI) / 2]) {
-          const cx = Math.cos(angle);
-          const cy = Math.sin(angle);
-          ctx.moveTo(node.sx + cx * reach, node.sy + cy * reach);
-          ctx.lineTo(node.sx + cx * (reach + 5), node.sy + cy * (reach + 5));
-        }
-        ctx.stroke();
-      } else if (queryCurrent) {
-        ctx.strokeStyle = "rgba(95, 230, 255, 0.55)";
-        ctx.lineWidth = 1;
-        ctx.save();
-        ctx.setLineDash([2, 5]);
-        ctx.lineDashOffset = REDUCED_MOTION ? 0 : -time * 16;
-        ctx.beginPath();
-        ctx.arc(node.sx, node.sy, node.sr + 12 + pulse * 2, 0, Math.PI * 2);
-        ctx.stroke();
-        ctx.restore();
-      }
+      ctx.arc(node.sx, node.sy, node.sr * (0.65 + 0.3 * pulse), 0, Math.PI * 2);
+      ctx.fill();
+      ctx.globalAlpha = 1;
       if (querySource) {
         const index = queryState.sourceIndex.get(node.id);
         if (index !== undefined) {
@@ -1574,20 +1533,18 @@ function draw(): void {
           ctx.restore();
         }
       }
-    } else if (queryVisited) {
-      ctx.strokeStyle = "#5fe6ff";
-      ctx.globalAlpha = 0.42 + 0.16 * pulse;
-      ctx.lineWidth = 0.9;
-      ctx.beginPath();
-      ctx.arc(node.sx, node.sy, node.sr + 4 + pulse, 0, Math.PI * 2);
-      ctx.stroke();
-    } else if (queryLive && relatedIds.has(node.id)) {
-      ctx.strokeStyle = "rgba(95, 230, 255, 0.65)";
-      ctx.globalAlpha = 0.28 + 0.2 * pulse;
-      ctx.lineWidth = 0.8;
-      ctx.beginPath();
-      ctx.arc(node.sx, node.sy, node.sr + 3.5 + pulse * 1.6, 0, Math.PI * 2);
-      ctx.stroke();
+    } else if (queryVisited || (queryLive && relatedIds.has(node.id))) {
+      const glow = glowFor(starColor(node));
+      const base = queryVisited ? 0.2 : 0.14;
+      const glowRadius = Math.max(20, node.sr * 4.5) * (0.9 + 0.15 * pulse);
+      ctx.globalAlpha = base + 0.14 * pulse;
+      ctx.drawImage(
+        glow,
+        node.sx - glowRadius,
+        node.sy - glowRadius,
+        glowRadius * 2,
+        glowRadius * 2,
+      );
       ctx.globalAlpha = 1;
     }
 
