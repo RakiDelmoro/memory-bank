@@ -208,19 +208,14 @@ function drawBackground() {
 }
 
 function drawBrain() {
-  const scale = 1.03;
-  const w = W * scale;
-  const h = W * scale;
-  const ox = (W - w) / 2;
-  const oy = (W - h) / 2;
   ctx.save();
   ctx.globalCompositeOperation = "lighter";
   ctx.globalAlpha = 0.35;
-  ctx.drawImage(brainGlow, ox, oy, w, h);
+  ctx.drawImage(brainGlow, 0, 0, W, W);
   ctx.restore();
   ctx.save();
   ctx.globalAlpha = 0.56;
-  ctx.drawImage(brainTint, ox, oy, w, h);
+  ctx.drawImage(brainTint, 0, 0, W, W);
   ctx.restore();
 }
 
@@ -339,6 +334,12 @@ window.drawFrame = (t) => {
   ctx.setTransform(k, 0, 0, k, 0, 0);
   ctx.clearRect(0, 0, W, W);
   drawBackground();
+  // Fit the brain and its network inside the card so nothing is clipped.
+  const fit = 0.9;
+  ctx.setTransform(
+    k * fit, 0, 0, k * fit,
+    k * W * (1 - fit) / 2, k * W * (1 - fit) / 2,
+  );
   drawBrain();
   drawEdges(t);
   drawNeurons(t);
