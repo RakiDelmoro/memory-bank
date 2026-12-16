@@ -13,7 +13,7 @@
  * from stable hashes, so a reload produces the same positions.
  */
 
-import { pointInBrain } from "./brain.ts";
+import { nearestBrainPoint, pointInBrain } from "./brain.ts";
 import type { NeuralNode } from "./types.ts";
 
 /** Scale budgets. Any change here must be visible in a diff and in SCALING.md. */
@@ -30,8 +30,6 @@ const CONVERSATION_RADIUS = 0.0155;
 const KEY_RADIUS = 0.0068;
 /** Increased padding between node edges. */
 const NODE_GAP = 0.006;
-/** Keep node centres this far from the cortical edge. */
-const MARGIN = 0.028;
 /** Weak attraction; links must not collapse the graph into a pile. */
 const LINK_PULL = 0.0014;
 const HOME_PULL = 0.0012;
@@ -39,6 +37,22 @@ const RELAX_ITERATIONS = 110;
 const FINAL_PASSES = 260;
 /** Seed spacing used while dart-throwing; overlaps are still resolved later. */
 const SEED_SEPARATION = 0.015;
+
+/**
+ * Interior candidates for groups whose angular slice points outside the
+ * silhouette (the central fissure, or a narrow lobe). Module-load cost is one
+ * pass over a 50x50 grid against the hemisphere outlines.
+ */
+const FALLBACK_GRID: ReadonlyArray<{ x: number; y: number }> = (() => {
+  const points: Array<{ x: number; y: number }> = [];
+  const step = 0.02;
+  for (let y = step / 2; y < 1; y += step) {
+    for (let x = step / 2; x < 1; x += step) {
+      if (pointInBrain(x, y)) points.push({ x, y });
+    }
+  }
+  return points;
+})();
 
 interface Group {
   conversation: NeuralNode;
@@ -117,7 +131,7 @@ function seedPoint(
   group: Group,
   index: number,
   existing: Array<{ x: number; y: number }>,
-): { x: number; y: number } | null {
+): { x: number; y: number } {
   const random = randomFor(`${group.cluster}\0${group.conversation.id}\0${index}`);
   let fallback: { x: number; y: number } | null = null;
   for (let attempt = 0; attempt < 70; attempt += 1) {
@@ -127,7 +141,7 @@ function seedPoint(
     const radius = 0.085 + 0.30 * Math.sqrt(random());
     const x = 0.5 + Math.cos(angle) * radius;
     const y = 0.5 + Math.sin(angle) * radius;
-    if (!pointInBrain(x, y, MARGIN)) continue;
+    if (!pointInBrain(x, y)) continue;
     fallback ??= { x, y };
     if (
       existing.every(
@@ -137,11 +151,33 @@ function seedPoint(
       return { x, y };
     }
   }
-  return fallback;
+  // The slice may point entirely at the fissure or outside a lobe. Pick the
+  // nearest interior grid point that still keeps its distance from the seeds.
+  const midAngle = (group.angleStart + group.angleEnd) / 2;
+  const desiredX = 0.5 + Math.cos(midAngle) * 0.22;
+  const desiredY = 0.5 + Math.sin(midAngle) * 0.22;
+  let spaced: { x: number; y: number } | null = null;
+  let spacedDistance = Infinity;
+  for (const point of FALLBACK_GRID) {
+    const distance = Math.hypot(point.x - desiredX, point.y - desiredY);
+    if (distance >= spacedDistance) continue;
+    if (
+      !existing.every(
+        (other) => Math.hypot(other.x - point.x, other.y - point.y) >= SEED_SEPARATION,
+      )
+    ) {
+      continue;
+    }
+    spaced = point;
+    spacedDistance = distance;
+  }
+  if (spaced) return spaced;
+  if (fallback) return fallback;
+  return nearestBrainPoint(desiredX, desiredY);
 }
 
 function inside(node: NodeState): boolean {
-  return pointInBrain(node.x, node.y, MARGIN);
+  return pointInBrain(node.x, node.y);
 }
 
 function pushToward(node: NodeState, x: number, y: number, amount: number): void {
@@ -232,19 +268,20 @@ export function layoutBrain(nodes: NeuralNode[]): Map<string, { x: number; y: nu
       .map((key) => byId.get(key.id))
       .filter((state): state is NodeState => Boolean(state));
     const fallbackAngle = (group.angleStart + group.angleEnd) / 2;
-    const fallback = {
-      x: 0.5 + Math.cos(fallbackAngle) * 0.21,
-      y: 0.5 + Math.sin(fallbackAngle) * 0.21,
-    };
+    const fallback = nearestBrainPoint(
+      0.5 + Math.cos(fallbackAngle) * 0.21,
+      0.5 + Math.sin(fallbackAngle) * 0.21,
+    );
     const center = keyStates.length
       ? {
           x: keyStates.reduce((sum, state) => sum + state.x, 0) / keyStates.length,
           y: keyStates.reduce((sum, state) => sum + state.y, 0) / keyStates.length,
         }
       : fallback;
-    if (!pointInBrain(center.x, center.y, MARGIN)) {
-      center.x = fallback.x;
-      center.y = fallback.y;
+    if (!pointInBrain(center.x, center.y)) {
+      const snapped = nearestBrainPoint(center.x, center.y);
+      center.x = snapped.x;
+      center.y = snapped.y;
     }
     const state: NodeState = {
       node: group.conversation,
@@ -301,8 +338,13 @@ export function layoutBrain(nodes: NeuralNode[]): Map<string, { x: number; y: nu
   for (let pass = 0; pass < FINAL_PASSES; pass += 1) {
     if (!separate(states)) break;
   }
-
+  // The last separation pass can push a node past the outline. Homes are
+  // guaranteed interior points, so clamp once more before publishing.
   for (const state of states) {
+    if (!inside(state)) {
+      state.x = state.homeX;
+      state.y = state.homeY;
+    }
     state.node.x = state.x;
     state.node.y = state.y;
     positions.set(state.node.id, { x: state.x, y: state.y });
