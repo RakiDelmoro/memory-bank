@@ -17,7 +17,7 @@
 import { existsSync } from "node:fs";
 import { join } from "node:path";
 
-import { AsrPreemptedError, AsrTranscriber, AsrUnavailableError } from "./asr.ts";
+import { AsrTranscriber, AsrUnavailableError } from "./asr.ts";
 import { config } from "./config.ts";
 import {
   BackgroundPreemptedError,
@@ -41,7 +41,7 @@ export class ModelsBusyError extends Error {
   }
 }
 
-function findLlamaServer(): string | null {
+export function findLlamaServer(): string | null {
   const configured = process.env.REPARTEE_LLAMA_SERVER;
   if (configured) {
     return Bun.which(configured) ?? (existsSync(configured) ? configured : null);
@@ -175,7 +175,6 @@ export class ModelManager {
   private asrStop: Promise<void> = Promise.resolve();
   private activeAsr = 0;
   private lastQueryAt = 0;
-  private lastUse = 0;
   private llmRetryAt = 0;
   private stopped = false;
   private state: ModelState = "unloaded";
@@ -263,7 +262,6 @@ export class ModelManager {
         if (
           this.hasForeground() ||
           this.activeAsr > 0 ||
-          this.state === "asr" ||
           this.state === "loading_asr"
         ) {
           throw new ModelsBusyError(
@@ -272,12 +270,21 @@ export class ModelManager {
         }
       }
       if (this.asr) {
-        // Only query/manual reach here with ASR still present.
-        this.preemptAsr();
+        if (reason === "query" || reason === "manual") {
+          this.preemptAsr();
+        } else {
+          // Idle resident ASR yields the GPU to indexing/warm-up; an active
+          // transcription (activeAsr > 0) was already rejected above.
+          const asr = this.asr;
+          this.asr = null;
+          if (this.state === "asr") this.state = "unloaded";
+          const stopped = asr.cancel();
+          this.asrStop = this.asrStop.then(() => stopped).catch(() => undefined);
+        }
       }
       await this.asrStop;
       if (this.state === "llm" && this.llama) {
-        this.lastUse = Date.now();
+        
         return;
       }
       if (!this.llama) {
@@ -308,7 +315,7 @@ export class ModelManager {
       this.llmRetryAt = 0;
       this.state = "llm";
       this.loadingReason = null;
-      this.lastUse = Date.now();
+      
     });
   }
 
@@ -343,7 +350,7 @@ export class ModelManager {
         );
       }
       if (this.state === "asr" && this.asr) {
-        this.lastUse = Date.now();
+        
         return this.asr;
       }
       this.state = "loading_asr";
@@ -358,7 +365,7 @@ export class ModelManager {
       }
       this.asr = new AsrTranscriber();
       this.state = "asr";
-      this.lastUse = Date.now();
+      
       return this.asr;
     });
   }
@@ -374,7 +381,7 @@ export class ModelManager {
       return await asr.transcribe(path);
     } finally {
       this.activeAsr -= 1;
-      this.lastUse = Date.now();
+      
     }
   }
 
@@ -406,7 +413,7 @@ export class ModelManager {
             return await work(new AbortController().signal);
           } finally {
             this.queryActive -= 1;
-            this.lastUse = Date.now();
+            
             this.lastQueryAt = Date.now();
             if (!this.hasForeground()) this.preempted = null;
           }
@@ -421,7 +428,6 @@ export class ModelManager {
       this.backgroundActive > 0 ||
       this.backgroundControllers.size > 0 ||
       this.activeAsr > 0 ||
-      this.state === "asr" ||
       this.state === "loading_asr"
     ) {
       throw new ModelsBusyError(
@@ -437,13 +443,12 @@ export class ModelManager {
           controller.signal.aborted ||
           this.hasForeground() ||
           this.activeAsr > 0 ||
-          this.state === "asr" ||
           this.state === "loading_asr"
         ) {
           throw new BackgroundPreemptedError(
             this.hasForeground()
               ? "a query took priority over background indexing"
-              : "speech transcription is using the GPU",
+              : "speech transcription is still loading the GPU",
           );
         }
         this.backgroundActive += 1;
@@ -466,7 +471,7 @@ export class ModelManager {
           }
         } finally {
           this.backgroundActive -= 1;
-          this.lastUse = Date.now();
+          
         }
       });
     } finally {
@@ -482,7 +487,6 @@ export class ModelManager {
       this.backgroundActive > 0 ||
       this.backgroundControllers.size > 0 ||
       this.activeAsr > 0 ||
-      this.state === "asr" ||
       this.state === "loading_asr" ||
       this.state === "loading_llm" ||
       this.state === "llm"

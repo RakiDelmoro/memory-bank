@@ -1,6 +1,5 @@
 import { cleanText } from "./audio.ts";
 import { config } from "./config.ts";
-import type { SearchHit } from "./types.ts";
 
 export const SUMMARY_PROMPT =
   "Summarize the conversation for a technical knowledge base. Cover the whole " +
@@ -9,23 +8,6 @@ export const SUMMARY_PROMPT =
   "and unresolved questions. Use three sentences for a short conversation and " +
   "six to ten concise bullet points for a long or multi-topic conversation. " +
   "Do not explain your reasoning or add facts.";
-
-export const ANSWER_PROMPT =
-  "You answer questions about the user's recorded conversations. Use only " +
-  "the numbered excerpts. Cite the excerpts you rely on as [1], [2]. If the " +
-  "excerpts do not answer the question, say so plainly. Do not invent " +
-  "details, names, or numbers. Answer in a few sentences.";
-
-/**
- * Exact-words mode still writes the answer with the model: the retrieval arm
- * is narrowed to the phrase, but the answer must not silently drop to a
- * non-AI path.
- */
-export const EXACT_ANSWER_PROMPT =
-  "The user searched for an exact phrase. Quote that phrase verbatim from the " +
-  "numbered excerpts, cite the excerpt as [1], [2], and add at most one " +
-  "sentence of surrounding context. Do not paraphrase, do not invent details, " +
-  "names, or numbers. If the phrase is absent from the excerpts, say so plainly.";
 
 export class InferenceUnavailableError extends Error {
   constructor(message: string) {
@@ -284,85 +266,4 @@ export class InferenceClient {
       this.completionTimeout(),
     );
   }
-
-  async ask(
-    question: string,
-    blocks: AnswerBlock[],
-    exact = false,
-  ): Promise<string> {
-    if (!blocks.length) return "";
-    return this.generate(
-      [
-        {
-          role: "system",
-          content: exact ? EXACT_ANSWER_PROMPT : ANSWER_PROMPT,
-        },
-        {
-          role: "user",
-          content:
-            `Excerpts:\n\n${formatAnswerBlocks(blocks)}\n\n` +
-            `Question: ${question}`,
-        },
-      ],
-      config.answerMaxTokens,
-      this.completionTimeout(),
-    );
-  }
-}
-
-/** One retrieved excerpt, numbered so the model can cite it. */
-export interface AnswerBlock {
-  hit: SearchHit;
-  text: string;
-}
-
-/** Model that turns retrieved excerpts into a written answer. */
-export interface Answerer {
-  ask(
-    question: string,
-    blocks: AnswerBlock[],
-    exact?: boolean,
-  ): Promise<string>;
-}
-
-function hitLabel(hit: SearchHit): string {
-  const when = (hit.started_at ?? "").slice(0, 16).replace("T", " ");
-  return when ? `${when} · ${hit.kind}` : hit.kind;
-}
-
-/**
- * Fits as many top-ranked hits as `maxChars` allows, numbering them [1..n] in
- * rank order. Truncates the last one at a word boundary rather than dropping
- * it, so citation numbers stay contiguous and match the returned sources.
- */
-export function answerBlocks(
-  hits: SearchHit[],
-  maxChars: number = config.answerContextChars,
-): AnswerBlock[] {
-  const blocks: AnswerBlock[] = [];
-  let budget = maxChars;
-  for (const hit of hits) {
-    const header = `[${blocks.length + 1}] ${hitLabel(hit)}`;
-    const available = budget - header.length - 1;
-    if (available <= 0) break;
-    const body = (hit.text || hit.snippet).trim();
-    if (!body) continue;
-    let text = body;
-    if (body.length > available) {
-      const cut = body.lastIndexOf(" ", available);
-      text = (cut > available / 2 ? body.slice(0, cut) : body.slice(0, available)).trim();
-    }
-    if (!text) break;
-    blocks.push({ hit, text });
-    budget -= header.length + text.length + 1;
-  }
-  return blocks;
-}
-
-export function formatAnswerBlocks(blocks: AnswerBlock[]): string {
-  return blocks
-    .map(
-      (block, index) => `[${index + 1}] ${hitLabel(block.hit)}\n${block.text}`,
-    )
-    .join("\n\n");
 }

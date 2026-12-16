@@ -14,7 +14,8 @@
 
 Memory Bank captures conversations from a custom ESP32 microphone array, transcribes
 them locally, and indexes each recording with a local language model. The archive is
-plain Markdown: there is no cloud service, database, embedding index, or vector store.
+plain Markdown; the retrieval cache is a disposable local SQLite index that can be
+rebuilt from the Markdown notes at any time. There is no cloud service or vector database.
 
 > Firmware: [RakiDelmoro/conversation-recorder](https://github.com/RakiDelmoro/conversation-recorder)
 
@@ -26,29 +27,32 @@ flowchart LR
   R -->|WAV + .done| D["data/recordings/YYYY-MM-DD/"]
   D --> W["worker"]
   W -->|local GPU| A["Qwen3-ASR 1.7B<br/>speech → transcript"]
-  W -->|local GPU| L["Qwen3-4B-Instruct<br/>title + gist + keys"]
+  W -->|local GPU| L["Qwen3-4B-Instruct<br/>Conversation Book sections"]
   W --> T["data/transcripts/YYYY-MM-DD/"]
   W --> K["knowledge-base/YYYY-MM-DD/<id>.md"]
-  K --> U["web UI + /api/ask<br/>tree-walk retrieval"]
+  K --> U["web UI + /api/ask<br/>hybrid retrieval"]
 ```
 
 1. **Capture** — the receiver owns the serial device and writes 16 kHz mono WAVs. The
    firmware only records while the receiver is running and sending its beacon.
 2. **Transcribe** — Qwen3-ASR runs locally on the GPU. Audio is chunked at silence,
    decoded in bounded jobs, and retained only when the detected language is English.
-3. **Index** — Qwen3-4B writes a title, gist, topics, entities, decisions, questions,
-   summary, and search keys into each Markdown note.
-4. **Browse / ask** — the web UI walks the knowledge-base tree and answers questions
-   from verified transcripts. Summaries are signposts; transcripts are ground truth.
+3. **Index** — Qwen3-4B writes a Conversation Book Markdown note: a summary,
+   conversation map, key index, decision/question registers, and self-contained
+   sections with their keys, evidence quotes, and transcript spans.
+4. **Browse / ask** — the web UI searches section cards and transcript spans with SQLite
+   FTS5 plus local embeddings, then verifies the passages before answering.
+   Summaries are signposts; transcripts are ground truth.
 
 ## Features
 
-- Fully local: two local models, no API keys, no outbound service.
+- Fully local: three local models, no API keys, no outbound service.
 - Plain Markdown archive: inspectable and editable with ordinary tools.
+- Disposable hybrid retrieval cache: FTS5 + local embeddings, rebuildable from Markdown.
 - English-only speech gate; non-English chunks are logged and omitted.
 - Two independently cached stages: transcript → knowledge-base entry.
 - Brain graph UI with clusters, search-key overlap, and hover inspection.
-- `/api/ask` answers questions by walking the tree, not by vector similarity.
+- `/api/ask` distinguishes direct answers, related context, and not found with citations.
 
 ## Requirements
 
@@ -58,9 +62,11 @@ flowchart LR
   the **I2S** firmware (not USB-audio firmware).
 - Bun 1.4+ and the model files described below.
 
-The two models do not fit on an 8 GB card simultaneously. The worker unloads one
-before loading the other. The LLM stays warm while idle; a user query preempts
-background indexing and ASR, and background indexing preempts ASR. Set
+The ASR and generation models do not fit on an 8 GB card simultaneously. The worker
+unloads one before loading the other. The LLM stays warm while idle; a user query
+preempts background indexing and ASR, and background indexing preempts ASR. The
+embedding model runs on CPU so it does not compete for GPU memory; the 4B model
+performs listwise memory verification instead of a separate small reranker. Set
 `REPARTEE_PRELOAD_LLM=0` to skip idle warming, or
 `REPARTEE_ASR_QUIET_SECONDS=0` to swap to ASR immediately after a query.
 
@@ -84,7 +90,7 @@ monitor first. The BUSID changes when the board moves to another USB port.
 In VS Code: **Dev Containers: Reopen in Container**.
 
 The container image includes the CUDA runtimes and the ASR host. `postCreateCommand`
-runs `bun install` and downloads the model weights into `models/` (about 4.5 GB on
+runs `bun install` and downloads the model weights into `models/` (about 5.3 GB on
 the first run).
 
 ### 3. Run
@@ -117,7 +123,8 @@ A normal start includes:
 | `bun run process <wav> --asr-only` | Transcribe only |
 | `bun run reindex` | Rebuild metadata for existing notes from stored transcripts |
 | `bun run check` | Typecheck and run the test suite |
-| `bun run tree` / `show` | Inspect the knowledge-base tree |
+| `bun run ask <query>` | Query the archive with hybrid retrieval |
+| `bun run show` | List or print knowledge-base conversations |
 
 Set `REPARTEE_SERIAL=/dev/ttyUSB0` if the board uses a USB-serial bridge instead of
 native CDC (`/dev/ttyACM0`).
@@ -129,19 +136,28 @@ data/
   recordings/YYYY-MM-DD/<id>.wav      original audio
   recordings/YYYY-MM-DD/<id>.wav.done capture complete
   transcripts/YYYY-MM-DD/<id>.json    text + metadata
+  index/retrieval.sqlite              derived FTS5 + embedding cache (rebuildable)
 knowledge-base/
-  YYYY-MM-DD/<id>.md                  title, gist, summary, keys, transcript refs
+  YYYY-MM-DD/<id>.md                  Conversation Book: map, key index, sections, transcript
 ```
 
 `data/` and `knowledge-base/` are intentionally git-ignored. Back up the WAVs and
 the knowledge-base directory together.
 
+Each schema-v3 Markdown note is a Conversation Book: frontmatter holds identity
+and display themes, while the body contains a Conversation Map, a Key Index,
+decision/question registers, and `S01`, `S02`, … sections. Every section has its
+own keys/topics/evidence and the exact transcript span, so retrieval reads the
+real words beside the navigation keys. Legacy v1 notes still load with the old
+frontmatter card; `bun run reindex` upgrades them.
+
 ## Models
 
-| Role | Model | Approx. size |
-|---|---|---:|
-| Speech-to-text | Qwen3-ASR 1.7B, Q8_0 GGUF | 2.19 GB |
-| Index cards and answers | Qwen3-4B-Instruct-2507, Q4_K_M | 2.33 GB |
+| Role | Model | Device | Approx. size |
+|---|---|---|---:|
+| Speech-to-text | Qwen3-ASR 1.7B, Q8_0 GGUF | GPU | 2.19 GB |
+| Index cards and answers | Qwen3-4B-Instruct-2507, Q4_K_M | GPU | 2.33 GB |
+| Chunk embeddings | Qwen3-Embedding-0.6B, Q8_0 GGUF | CPU | 0.61 GB |
 
 Weights are downloaded into `models/` by `.devcontainer/setup-models.sh`; they are
 not baked into the container image.
@@ -150,8 +166,11 @@ not baked into the container image.
 
 The brain visualization is served at `:3000`. At default zoom it shows conversations
 and shared keys; hover reveals related nodes and full labels. The floating brain at
-bottom-right opens the query panel. `/api/ask` returns the answer plus the
-conversations and tree routes it considered.
+bottom-right opens the query panel. `/api/ask` expands the question, fuses FTS5 and
+embedding hits, reranks transcript chunks, and returns a direct/related/unrelated
+verdict plus cited conversations. If the first pass finds no supporting passage,
+one bounded evidence-guided retry expands search terms from the closest memories.
+The SQLite cache is refreshed from the Markdown notes automatically.
 
 At larger archives the UI applies fixed scale budgets; see [SCALING.md](SCALING.md)
 for the current limits and the Playwright stress harness in `scripts/stress-brain.mjs`.
@@ -163,7 +182,7 @@ bun run check
 ```
 
 The suite covers receiver framing, audio chunking, ASR error handling, KB
-serialization, tree retrieval, titles, and the neural graph.
+serialization, hybrid retrieval, titles, and the neural graph.
 
 ## Status
 

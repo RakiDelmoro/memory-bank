@@ -40,4 +40,10 @@ fetch \
   "$ROOT/models/Qwen3-ASR-1.7B/Qwen3-ASR-1.7B-Q8_0.gguf" \
   2185030624
 
+# The embedding model runs on CPU so it does not compete with the GPU scheduler.
+fetch \
+  "https://huggingface.co/Qwen/Qwen3-Embedding-0.6B-GGUF/resolve/main/Qwen3-Embedding-0.6B-Q8_0.gguf" \
+  "$ROOT/models/Qwen3-Embedding-0.6B-GGUF/Qwen3-Embedding-0.6B-Q8_0.gguf" \
+  639150592
+
 echo "model assets ready in $ROOT/models"

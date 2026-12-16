@@ -212,6 +212,8 @@ function entryFromMetadata(
     decisions: metadata.decisions,
     questions: metadata.questions,
     keys: metadata.keys,
+    themes: metadata.themes ?? (metadata.title ? [metadata.title] : []),
+    sections: metadata.sections ?? [],
   };
 }
 

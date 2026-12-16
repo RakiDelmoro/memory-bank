@@ -22,6 +22,27 @@ import {
   VIEW_BRAIN_OUTLINE,
 } from "../../src/brain.ts";
 
+type ConversationEvidence = {
+  id: string;
+  text: string;
+  quote: string;
+  startChar: number | null;
+  endChar: number | null;
+};
+
+type ConversationSection = {
+  id: string;
+  startChar: number;
+  endChar: number;
+  summary: string;
+  topics: string[];
+  entities: string[];
+  decisions: ConversationEvidence[];
+  questions: ConversationEvidence[];
+  keys: string[];
+  aliases: string[];
+};
+
 type Conversation = {
   id: string;
   device: string | null;
@@ -41,6 +62,8 @@ type Conversation = {
   questions: string[];
   transcript?: string;
   keys?: string[];
+  themes?: string[];
+  sections?: ConversationSection[];
 };
 
 type GraphNode = NeuralNode & {
@@ -74,6 +97,8 @@ type AskResult = {
   rejected: Array<{ id: string; reason: string }>;
   backtracks: number;
   exhausted: boolean;
+  verdict?: "direct" | "related" | "unrelated";
+  interpretation?: string;
 };
 
 const WORLD = 2000;
@@ -2116,6 +2141,9 @@ function renderConversation(row: Conversation, node: GraphNode): void {
   const entities = row.entities ?? [];
   const decisions = row.decisions ?? [];
   const questions = row.questions ?? [];
+  const themes = row.themes ?? [];
+  const bookSections = row.sections ?? [];
+  const isBook = bookSections.length > 0;
   const chipRow = (values: string[]): HTMLElement =>
     el(
       "div",
@@ -2131,14 +2159,16 @@ function renderConversation(row: Conversation, node: GraphNode): void {
           chipRow(values),
         )
       : null;
-  const hasBrief = Boolean(row.gist || topics.length || entities.length);
+  const hasBrief = Boolean(
+    row.gist || (isBook ? themes.length : topics.length || entities.length),
+  );
   const brief = hasBrief
     ? el(
         "div",
         { class: "brief" },
         row.gist ? el("p", { class: "summary-lead brief-gist", text: row.gist }) : null,
-        briefGroup("Topics", topics),
-        briefGroup("Entities", entities),
+        isBook ? briefGroup("Themes", themes) : briefGroup("Topics", topics),
+        isBook ? null : briefGroup("Entities", entities),
       )
     : null;
   const briefList = (values: string[]): HTMLElement =>
@@ -2148,7 +2178,7 @@ function renderConversation(row: Conversation, node: GraphNode): void {
       values.map((value) => el("li", { text: value })),
     );
   const keyChips =
-    topics.length || entities.length
+    isBook || topics.length || entities.length
       ? null
       : el(
           "div",
@@ -2161,50 +2191,152 @@ function renderConversation(row: Conversation, node: GraphNode): void {
           ),
         );
 
-  const parts: Array<HTMLElement | null> = [
+  const evidenceList = (items: ConversationEvidence[]): HTMLElement =>
     el(
-      "div",
-      {},
-      el("div", { class: "eyebrow", text: `${node.cluster ?? "unfiled"} · ${row.status}` }),
-      el("h2", { text: node.label }),
-    ),
-    facts,
-    brief,
-    decisions.length ? section("Decisions", briefList(decisions)) : null,
-    questions.length ? section("Open questions", briefList(questions)) : null,
-    keyChips,
-    row.summary ? section("Summary", summaryBlock(row.summary, !row.gist)) : null,
-    row.transcript ? section("Transcript", transcriptBlock(row.transcript)) : null,
-    section(
-      "Related — by shared search keys",
-      related.length
-        ? el(
-            "ul",
-            { class: "related" },
-            related.map((tie) =>
+      "ul",
+      { class: "brief-list book-evidence" },
+      items.map((item) =>
+        el(
+          "li",
+          {},
+          el("span", { class: "book-evidence-id", text: item.id }),
+          el("span", { text: item.text }),
+          item.quote
+            ? el("blockquote", {
+                class: "book-quote",
+                text: `“${item.quote}”`,
+              })
+            : null,
+        ),
+      ),
+    );
+
+  const renderBookSection = (book: ConversationSection): HTMLElement => {
+    const label =
+      book.topics.slice(0, 2).join(" · ") ||
+      book.keys.slice(0, 2).join(" · ") ||
+      book.id;
+    const transcriptText =
+      row.transcript?.slice(book.startChar, book.endChar) ?? "";
+    const details = el("details", { class: "book-section" });
+    details.append(
+      el(
+        "summary",
+        { class: "book-section-summary" },
+        el("span", { class: "book-section-id", text: book.id }),
+        el("span", { class: "book-section-title", text: label }),
+        el("span", {
+          class: "book-section-count",
+          text: `${book.decisions.length} decisions · ${book.questions.length} questions`,
+        }),
+      ),
+    );
+    const body = el("div", { class: "book-section-body" });
+    if (book.summary) {
+      body.append(el("p", { class: "summary-copy", text: book.summary }));
+    }
+    const appendGroup = (labelText: string, values: string[]): void => {
+      const group = briefGroup(labelText, values);
+      if (group) body.append(group);
+    };
+    appendGroup("Keys", book.keys);
+    appendGroup("Aliases", book.aliases);
+    if (book.decisions.length) {
+      body.append(
+        el(
+          "div",
+          { class: "book-group" },
+          el("span", { class: "brief-label", text: "Decisions" }),
+          evidenceList(book.decisions),
+        ),
+      );
+    }
+    if (book.questions.length) {
+      body.append(
+        el(
+          "div",
+          { class: "book-group" },
+          el("span", { class: "brief-label", text: "Open questions" }),
+          evidenceList(book.questions),
+        ),
+      );
+    }
+    if (transcriptText) {
+      body.append(
+        el(
+          "div",
+          { class: "book-group" },
+          el("span", { class: "brief-label", text: "Transcript" }),
+          transcriptBlock(transcriptText),
+        ),
+      );
+    }
+    details.append(body);
+    return details;
+  };
+
+  const header = el(
+    "div",
+    {},
+    el("div", { class: "eyebrow", text: `${node.cluster ?? "unfiled"} · ${row.status}` }),
+    el("h2", { text: node.label }),
+  );
+  const summarySection = row.summary
+    ? section("Summary", summaryBlock(row.summary, !row.gist))
+    : null;
+  const relatedSection = section(
+    "Related — by shared search keys",
+    related.length
+      ? el(
+          "ul",
+          { class: "related" },
+          related.map((tie) =>
+            el(
+              "li",
+              {},
               el(
-                "li",
-                {},
-                el(
-                  "button",
-                  { type: "button", onclick: () => setFocus(tie.other) },
-                  el("span", { text: tie.other.label }),
-                  el("span", {
-                    class: "shares",
-                    text:
-                      `${tie.other.started_at ? tie.other.started_at.slice(0, 16).replace("T", " ") : "?"} · ` +
-                      `${fmtDuration(tie.other.duration_s)} · shares: ${tie.keys.join(", ")}`,
-                  }),
-                ),
+                "button",
+                { type: "button", onclick: () => setFocus(tie.other) },
+                el("span", { text: tie.other.label }),
+                el("span", {
+                  class: "shares",
+                  text:
+                    `${tie.other.started_at ? tie.other.started_at.slice(0, 16).replace("T", " ") : "?"} · ` +
+                    `${fmtDuration(tie.other.duration_s)} · shares: ${tie.keys.join(", ")}`,
+                }),
               ),
             ),
-          )
-        : el("p", {
-            class: "cut",
-            text: "No other conversation shares a search key with this one.",
-          }),
-    ),
-  ];
+          ),
+        )
+      : el("p", {
+          class: "cut",
+          text: "No other conversation shares a search key with this one.",
+        }),
+  );
+
+  const parts: Array<HTMLElement | null> = isBook
+    ? [
+        header,
+        facts,
+        brief,
+        summarySection,
+        section(
+          `Conversation sections · ${bookSections.length}`,
+          el("div", { class: "book-sections" }, ...bookSections.map(renderBookSection)),
+        ),
+        relatedSection,
+      ]
+    : [
+        header,
+        facts,
+        brief,
+        decisions.length ? section("Decisions", briefList(decisions)) : null,
+        questions.length ? section("Open questions", briefList(questions)) : null,
+        keyChips,
+        summarySection,
+        row.transcript ? section("Transcript", transcriptBlock(row.transcript)) : null,
+        relatedSection,
+      ];
   panelBody.replaceChildren(...parts.filter((part): part is HTMLElement => part !== null));
 }
 
@@ -2332,7 +2464,7 @@ function applyQueryProgress(event: QueryProgressEvent): void {
         ? `Checking “${names[0]}”…`
         : names.length > 1
           ? `Checking ${names.length} notes · ${preview}${names.length > 2 ? " …" : ""}`
-          : "Walking the memory-bank tree…",
+          : "Searching recorded conversations…",
     );
   } else if (event.kind === "verifying") {
     queryState.phase = "verifying";
@@ -2386,6 +2518,7 @@ function openAnswerPanel(
   body: string,
   sessions: string[],
   failed = false,
+  verdict?: AskResult["verdict"],
 ): void {
   state.focused = null;
   expansionId = null;
@@ -2423,7 +2556,11 @@ function openAnswerPanel(
       {},
       el("div", {
         class: "eyebrow",
-        text: failed ? "query failed" : `memory bank answer · ${question}`,
+        text: failed
+          ? "query failed"
+          : verdict === "related"
+            ? `memory bank · related context · ${question}`
+            : `memory bank answer · ${question}`,
       }),
       el("h2", { text: question }),
     ),
@@ -2467,7 +2604,7 @@ async function sendAsk(query: string): Promise<void> {
   expansionId = null;
   hideTip();
   beginQueryState();
-  showQueryHud("Walking the memory-bank tree…");
+  showQueryHud("Searching recorded conversations…");
 
   let settled = false;
   let hasProgress = false;
@@ -2484,7 +2621,7 @@ async function sendAsk(query: string): Promise<void> {
     } else if (status.state === "loading_llm") {
       showQueryHud("Loading language model (first query can take a few minutes)…");
     } else if (status.state === "llm" && !hasProgress) {
-      showQueryHud("Walking the memory-bank tree…");
+      showQueryHud("Searching recorded conversations…");
     }
   };
   const pollModelStatus = async (): Promise<void> => {
@@ -2559,7 +2696,13 @@ async function sendAsk(query: string): Promise<void> {
     if (!result) throw new Error("query ended without an answer");
     applyQueryResult(result);
     hideQueryHud();
-    openAnswerPanel(text, result.answer || "No answer returned.", result.sessions);
+    openAnswerPanel(
+      text,
+      result.answer || "No answer returned.",
+      result.sessions,
+      false,
+      result.verdict,
+    );
   } catch (error) {
     stopQueryAnimation();
     queryState.active = false;

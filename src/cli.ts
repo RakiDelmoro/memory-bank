@@ -14,8 +14,11 @@ import { startModelServer } from "./model-server.ts";
 import * as knowledgeBase from "./knowledge-base.ts";
 import { logger } from "./log.ts";
 import { runSerial } from "./receiver.ts";
-import { askTree } from "./tree.ts";
-import { LlmNavigator } from "./tree-llm.ts";
+import { HybridRetriever, LlmRetrievalClient } from "./retrieval.ts";
+import {
+  LocalEmbeddingModels,
+  embeddingModelAvailable,
+} from "./retrieval-index.ts";
 import { createMetadataExtractor } from "./metadata.ts";
 import { reindexNotes } from "./reindex.ts";
 import { startServer, SearchService } from "./api.ts";
@@ -171,11 +174,26 @@ async function serve(args: string[]): Promise<void> {
   // The graph needs no model, so `web` starts whether or not one is running.
   // Question answering is attached only when the LLM answers, and `/health`
   // reports which of the two you have.
-  let navigator: LlmNavigator | null = null;
+  let retriever: HybridRetriever | null = null;
   if (!flag(parsed.values["no-ask"])) {
     const client = new InferenceClient();
     if (await client.health()) {
-      navigator = new LlmNavigator(client);
+      const models = embeddingModelAvailable()
+        ? new LocalEmbeddingModels()
+        : null;
+      if (!models) {
+        log.warn(
+          "embedding model is missing; using lexical retrieval only. " +
+            "Run `.devcontainer/setup-models.sh` for hybrid retrieval.",
+        );
+      }
+      retriever = new HybridRetriever({
+        root,
+        llm: new LlmRetrievalClient(client),
+        embedder: models?.embedder ?? null,
+        onWarm: models ? () => models.warm() : undefined,
+        onClose: models ? () => models.close() : undefined,
+      });
     } else {
       log.warn(
         `no language model at ${client.url}; serving the graph only. ` +
@@ -183,43 +201,56 @@ async function serve(args: string[]): Promise<void> {
       );
     }
   }
-  const service = new SearchService({ knowledgeBaseDir: root, navigator });
+  const service = new SearchService({ knowledgeBaseDir: root, retriever });
   await service.initialize();
-  startServer(service);
+  const web = startServer(service);
+  let stopping = false;
+  const stop = async (): Promise<void> => {
+    if (stopping) return;
+    stopping = true;
+    web.stop(true);
+    await service.close();
+    process.exit(0);
+  };
+  process.once("SIGINT", () => void stop());
+  process.once("SIGTERM", () => void stop());
 }
 
-async function treeCommand(args: string[]): Promise<void> {
+async function askCommand(args: string[]): Promise<void> {
   const parsed = valuesOf(args, {
     "knowledge-base": { type: "string" },
-    beam: { type: "string" },
-    leaves: { type: "string" },
     json: { type: "boolean" },
   });
   const query = parsed.positionals.join(" ").trim();
-  if (!query) throw new Error("tree needs a query");
+  if (!query) throw new Error("ask needs a query");
   const root = resolve(
     text(parsed.values["knowledge-base"], config.knowledgeBaseDir),
   );
-  const result = await askTree(query, {
+  const client = new InferenceClient();
+  const models = embeddingModelAvailable()
+    ? new LocalEmbeddingModels()
+    : null;
+  const retriever = new HybridRetriever({
     root,
-    navigator: new LlmNavigator(),
-    navigate: {
-      beam: numberValue(parsed.values.beam, 3),
-      maxLeaves: numberValue(parsed.values.leaves, 3),
-    },
+    llm: new LlmRetrievalClient(client),
+    embedder: models?.embedder ?? null,
+    onWarm: models ? () => models.warm() : undefined,
+    onClose: models ? () => models.close() : undefined,
   });
-  if (flag(parsed.values.json)) {
-    print(result);
-    return;
-  }
-  console.log(result.answer);
-  console.log("");
-  console.log(`considered ${result.considered.length} nodes, ${result.backtracks} backtracks`);
-  for (const hit of result.hits) {
-    console.log(`  ✓ ${hit.id} via ${hit.route.path.join(" › ")}`);
-  }
-  for (const miss of result.rejected) {
-    console.log(`  ✗ ${miss.id}: ${miss.reason}`);
+  try {
+    const result = await retriever.ask(query);
+    if (flag(parsed.values.json)) {
+      print(result);
+      return;
+    }
+    console.log(result.answer);
+    if (result.sessions.length) {
+      console.log("");
+      console.log("sources:");
+      for (const id of result.sessions) console.log(`  ${id}`);
+    }
+  } finally {
+    await retriever.closeAsync();
   }
 }
 
@@ -235,7 +266,7 @@ async function main(): Promise<void> {
         "  process <wav>    transcribe and store one recording",
         "                   --asr-only   stop after the transcript",
         "                   --json       print the transcript JSON with --asr-only",
-        "  tree <query>     query the knowledge-base tree",
+        "  ask <query>      answer a question with hybrid retrieval",
         "  reindex          rebuild note metadata from stored transcripts",
         "                   --start N --limit N --dry-run --no-backup --json",
         "  show [id]        list recent conversations, or print one",
@@ -247,7 +278,7 @@ async function main(): Promise<void> {
   if (command === "receiver") return receiver(rest);
   if (command === "worker") return worker(rest);
   if (command === "serve") return serve(rest);
-  if (command === "tree") return treeCommand(rest);
+  if (command === "ask") return askCommand(rest);
   if (command === "reindex") return reindex(rest);
 
   if (command === "show") {

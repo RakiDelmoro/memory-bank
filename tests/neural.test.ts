@@ -167,6 +167,33 @@ describe("knowledge graph", () => {
     );
   });
 
+  test("caps graph keys derived from many Conversation Book sections", () => {
+    const root = tempRoot();
+    const sections = Array.from({ length: 3 }, (_, sectionIndex) => ({
+      id: `S0${sectionIndex + 1}`,
+      startChar: 0,
+      endChar: 10,
+      summary: `Section ${sectionIndex + 1}`,
+      topics: [],
+      entities: [],
+      decisions: [],
+      questions: [],
+      keys: Array.from(
+        { length: 20 },
+        (_, keyIndex) => `section-${sectionIndex}-key-${keyIndex}`,
+      ),
+      aliases: [],
+      transcript: "transcript",
+    }));
+    store(root, [
+      entry("20261128-120000-a", [], { sections }),
+    ]);
+    const graph = neuralMap(root);
+    const keyNodes = graph.nodes.filter((node) => node.kind === "key");
+    expect(keyNodes.length).toBeGreaterThan(0);
+    expect(keyNodes.length).toBeLessThanOrEqual(24);
+  });
+
   test("is empty for an empty archive", () => {
     expect(neuralMap(tempRoot())).toEqual({ nodes: [], links: [], clusters: [] });
   });

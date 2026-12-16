@@ -112,7 +112,6 @@ export function startModelServer(manager: ModelManager): { stop: () => void } {
 
         return json({ error: "not found" }, 404);
       } catch (error) {
-        log.error(`${request.method} ${url.pathname} failed`, error);
         if (error instanceof NonEnglishError) {
           return json(
             {
@@ -128,17 +127,20 @@ export function startModelServer(manager: ModelManager): { stop: () => void } {
           error instanceof BackgroundPreemptedError ||
           error instanceof AsrPreemptedError
         ) {
+          log.debug(`${request.method} ${url.pathname} paused: ${error.message}`);
           return json({ error: "preempted", detail: error.message }, 409);
         }
         if (
           error instanceof InferenceUnavailableError ||
           error instanceof AsrUnavailableError
         ) {
+          log.warn(`${request.method} ${url.pathname}: ${error.message}`);
           return json(
             { error: "model unavailable", detail: error.message },
             503,
           );
         }
+        log.error(`${request.method} ${url.pathname} failed`, error);
         return json({ error: "internal error" }, 500);
       }
     },

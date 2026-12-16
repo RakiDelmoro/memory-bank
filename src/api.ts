@@ -6,7 +6,7 @@ import { InferenceUnavailableError } from "./inference.ts";
 import * as knowledgeBase from "./knowledge-base.ts";
 import { logger } from "./log.ts";
 import { neuralMap } from "./neural.ts";
-import { askTree, type Navigator, type QueryProgress } from "./tree.ts";
+import type { QueryProgress } from "./retrieval.ts";
 import type { AskResult, NeuralData } from "./types.ts";
 
 const log = logger("api");
@@ -25,32 +25,53 @@ function stringField(payload: Record<string, unknown>, key: string): string {
   return typeof value === "string" ? value : "";
 }
 
+export interface Retriever {
+  ask(
+    question: string,
+    onProgress?: (event: QueryProgress) => void,
+  ): Promise<AskResult>;
+  warm?(): Promise<void>;
+  closeAsync?(): Promise<void>;
+  close?(): void;
+}
+
 /**
- * Serves the knowledge graph and, when a navigator is present, answers
+ * Serves the knowledge graph and, when a retriever is present, answers
  * questions. The graph needs no model at all — it is key overlap — so `web`
- * starts without one and reports `answer: false` until an LLM is reachable.
+ * starts without one and reports `answer: false` until the models are ready.
  */
 export class SearchService {
   readonly knowledgeBaseDir: string;
-  readonly navigator: Navigator | null;
+  readonly retriever: Retriever | null;
 
   constructor(options: {
     knowledgeBaseDir: string;
-    navigator?: Navigator | null;
+    retriever?: Retriever | null;
   }) {
     this.knowledgeBaseDir = options.knowledgeBaseDir;
-    this.navigator = options.navigator ?? null;
+    this.retriever = options.retriever ?? null;
   }
 
-  /** Nothing to build: the archive is the index. */
-  async initialize(): Promise<void> {}
+  /** Warm the derived index in the background; the graph stays available. */
+  async initialize(): Promise<void> {
+    if (!this.retriever?.warm) return;
+    void this.retriever.warm().catch((error) => {
+      log.warn(
+        `retrieval index warm-up failed: ${error instanceof Error ? error.message : String(error)}`,
+      );
+    });
+  }
+
+  async close(): Promise<void> {
+    await this.retriever?.closeAsync?.();
+  }
 
   health(): Record<string, unknown> {
     return {
       ok: true,
-      retrieval: "tree",
+      retrieval: "hybrid",
       conversations: knowledgeBase.count(this.knowledgeBaseDir),
-      answer: this.navigator !== null,
+      answer: this.retriever !== null,
     };
   }
 
@@ -82,31 +103,16 @@ export class SearchService {
         rejected: [],
         backtracks: 0,
         exhausted: true,
+        verdict: "unrelated",
+        interpretation: "",
       };
     }
-    if (!this.navigator) {
+    if (!this.retriever) {
       throw new ModelUnavailableError(
         "this server was started without a language model; run `bun run dev` to ask questions",
       );
     }
-    const result = await askTree(query, {
-      root: this.knowledgeBaseDir,
-      navigator: this.navigator,
-      onProgress,
-    });
-    return {
-      answer: result.answer,
-      sessions: result.hits.map((hit) => hit.id),
-      routes: result.hits.map((hit) => ({
-        id: hit.id,
-        path: hit.route.path,
-        reasons: hit.route.reasons,
-      })),
-      considered: result.considered,
-      rejected: result.rejected,
-      backtracks: result.backtracks,
-      exhausted: result.exhausted,
-    };
+    return this.retriever.ask(query, onProgress);
   }
 
   neural(): NeuralData {
@@ -185,6 +191,9 @@ export function startServer(service: SearchService): WebServer {
     port: config.webPort,
     hostname: config.webHost,
     development: !config.production,
+    // Ask requests can wait for model swaps or CPU retrieval setup before
+    // flushing progress; Bun's default 10 s idle cutoff would drop the stream.
+    idleTimeout: 255,
     async fetch(request) {
       const url = new URL(request.url);
       try {

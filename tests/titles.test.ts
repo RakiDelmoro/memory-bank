@@ -132,6 +132,95 @@ describe("titles", () => {
     expect(meta.keys).not.toContain("imaginary bolt");
   });
 
+  test("retains per-section evidence, aliases, and themes", async () => {
+    const transcript =
+      "We discussed wind uplift on the west wall and a washer. " +
+      "The team decided to use a central bolt and washer. " +
+      "Can the washer resist the full load?";
+    const mock = {
+      askJson: async (_messages: unknown[], _max: number, schema: { name: string }) => {
+        if (schema.name === "chunk_extraction") {
+          return {
+            chunkSummary: "Wind uplift, anchoring, and a washer are discussed.",
+            aliases: ["wind uplift", "west wall anchoring"],
+            items: [
+              { kind: "key", value: "wind uplift", quote: "wind uplift on the west wall", salience: "primary" },
+              { kind: "topic", value: "uplift", quote: "wind uplift" },
+              {
+                kind: "decision",
+                value: "Use a central bolt and washer.",
+                quote: "decided to use a central bolt and washer",
+              },
+              {
+                kind: "question",
+                value: "Can the washer resist the full load?",
+                quote: "Can the washer resist the full load?",
+              },
+            ],
+          };
+        }
+        return {
+          summary: "Wind uplift on the west wall was discussed.",
+          gist: "The team decides how to anchor the west wall.",
+          titles: ["West-wall wind uplift anchoring"],
+          topics: ["uplift"],
+        };
+      },
+    } as unknown as InferenceClient;
+    const meta = await extractNoteMetadata(transcript, mock);
+    expect(meta.sections).toHaveLength(1);
+    expect(meta.sections?.[0]?.aliases).toEqual([
+      "wind uplift",
+      "west wall anchoring",
+    ]);
+    expect(meta.sections?.[0]?.decisions[0]?.quote).toBe(
+      "decided to use a central bolt and washer",
+    );
+    expect(meta.sections?.[0]?.decisions[0]?.startChar).toBeGreaterThanOrEqual(0);
+    expect(meta.themes?.[0]).toBe("West-wall wind uplift anchoring");
+    expect(meta.themes).toContain("uplift");
+  });
+
+  test("drops pronoun noise and keyword-list summaries", async () => {
+    const transcript =
+      "We talk about the flat bar. It is not good. So we need an angle bar for the beam.";
+    const mock = {
+      askJson: async (_messages: unknown[], _max: number, schema: { name: string }) => {
+        if (schema.name === "chunk_extraction") {
+          return {
+            chunkSummary: "flat bar, angle bar, beam",
+            aliases: ["angle bar"],
+            items: [
+              { kind: "key", value: "We", quote: "We talk" },
+              { kind: "key", value: "So", quote: "So we" },
+              { kind: "key", value: "bar is", quote: "bar. It is" },
+              { kind: "key", value: "angle bar", quote: "angle bar" },
+              { kind: "topic", value: "We", quote: "We talk" },
+              { kind: "topic", value: "beam", quote: "beam" },
+              { kind: "entity", value: "We", quote: "We talk" },
+              { kind: "entity", value: "angle bar", quote: "angle bar" },
+            ],
+          };
+        }
+        return {
+          summary: "The flat bar is rejected for an angle bar.",
+          gist: "The team chooses an angle bar for the beam.",
+          titles: ["Angle bar for the beam"],
+          topics: ["angle bar"],
+        };
+      },
+    } as unknown as InferenceClient;
+    const meta = await extractNoteMetadata(transcript, mock);
+    expect(meta.sections?.[0]?.keys).not.toContain("We");
+    expect(meta.sections?.[0]?.keys).not.toContain("So");
+    expect(meta.sections?.[0]?.keys).not.toContain("bar is");
+    expect(meta.sections?.[0]?.keys).toContain("angle bar");
+    expect(meta.sections?.[0]?.topics).not.toContain("We");
+    expect(meta.sections?.[0]?.entities).not.toContain("We");
+    expect(meta.sections?.[0]?.summary).not.toBe("flat bar, angle bar, beam");
+    expect(meta.sections?.[0]?.summary.length).toBeGreaterThan(10);
+  });
+
   test("repairs or falls back when the summary invents a number", async () => {
     const transcript = "We discussed wind uplift on the west wall and a washer.";
     let reduceCalls = 0;

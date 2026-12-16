@@ -15,6 +15,7 @@ import {
   statementSupported,
   ungroundedNumbers,
   valueGroundedInQuote,
+  type TranscriptChunk,
 } from "./grounding.ts";
 import {
   InferenceClient,
@@ -23,6 +24,7 @@ import {
 } from "./inference.ts";
 import * as knowledgeBase from "./knowledge-base.ts";
 import { logger } from "./log.ts";
+import type { NoteEvidence, NoteSection } from "./types.ts";
 
 const log = logger("metadata");
 
@@ -30,6 +32,7 @@ const MAX_KEYS = 10;
 const MAX_KEY_LENGTH = 48;
 const MAX_ENTITY_LENGTH = 80;
 const MAX_ITEMS = 16;
+const SECTION_CHARS = 2_600;
 const MAP_MAX_TOKENS = 1_600;
 const REDUCE_MAX_TOKENS = 1_200;
 
@@ -42,6 +45,8 @@ export interface NoteMetadata {
   decisions: string[];
   questions: string[];
   keys: string[];
+  themes?: string[];
+  sections?: NoteSection[];
 }
 
 export interface ExtractProgress {
@@ -69,8 +74,10 @@ export interface ExtractOptions extends ExtractRunOptions {
 const MAP_PROMPT =
   "Extract grounded facts from this chunk of a recorded conversation. Use " +
   "only information stated in the chunk and the speakers' own wording. " +
-  "Return JSON with chunkSummary (1-2 plain sentences) and items. Every item " +
-  "must include quote copied VERBATIM from the chunk.\n" +
+  "Return JSON with chunkSummary (1-2 complete sentences summarizing the main " +
+  "discussion, not a keyword list), aliases (short alternate names or search " +
+  "phrases useful for finding this chunk; navigation hints only, never facts), " +
+  "and items. Every item must include quote copied VERBATIM from the chunk.\n" +
   "Item kinds:\n" +
   "- key: main subject anchors a person would search for to find this " +
   "conversation (recurring topics, project/system names, materials, parts, " +
@@ -82,8 +89,9 @@ const MAP_PROMPT =
   "- decision: explicit decision made in the chunk.\n" +
   "- question: unresolved question raised in the chunk.\n" +
   "- fact: concrete fact useful for a whole-recording summary.\n" +
-  "Do not invent terms, numbers, names, or connections. Do not output " +
-  "generic words like meeting, conversation, discussion, or work as keys. " +
+  "Do not invent terms, numbers, names, or connections. Never use pronouns, " +
+  "auxiliary verbs, fillers, or generic words (we, it, so, is, to be, here we, " +
+  "meeting, conversation, discussion, work) as keys, topics, or entities. " +
   "Never output instruction words. Return at most 16 high-value items; " +
   "omit padding and duplicate tags.";
 
@@ -114,6 +122,11 @@ const MAP_SCHEMA: JsonSchema = {
     type: "object",
     properties: {
       chunkSummary: { type: "string" },
+      aliases: {
+        type: "array",
+        maxItems: 8,
+        items: { type: "string", maxLength: 80 },
+      },
       items: {
         type: "array",
         maxItems: MAX_ITEMS,
@@ -132,7 +145,7 @@ const MAP_SCHEMA: JsonSchema = {
         },
       },
     },
-    required: ["items"],
+    required: ["items", "aliases"],
   },
 };
 
@@ -162,6 +175,7 @@ interface ValidatedItem {
 
 interface RawMap {
   chunkSummary?: unknown;
+  aliases?: unknown;
   items?: unknown;
 }
 
@@ -183,7 +197,52 @@ const GENERIC_KEY: Record<string, true> = {
   topic: true, topics: true, key: true, keys: true, term: true, terms: true,
   example: true, name: true, names: true, word: true, words: true,
   phrase: true, phrases: true,
+  we: true, i: true, you: true, he: true, she: true, it: true, they: true,
+  them: true, us: true, me: true, my: true, our: true, your: true,
+  his: true, her: true, its: true, their: true, is: true, are: true,
+  was: true, were: true, be: true, been: true, being: true, am: true,
+  so: true, and: true, or: true, but: true, if: true, then: true,
+  than: true, because: true, as: true, at: true, by: true, for: true,
+  from: true, in: true, into: true, of: true, on: true, to: true,
+  up: true, down: true, out: true, over: true, under: true, with: true,
+  about: true, here: true, there: true, this: true, that: true,
+  these: true, those: true, what: true, when: true, where: true,
+  which: true, who: true, how: true, why: true, do: true, does: true,
+  did: true, done: true, have: true, has: true, had: true, can: true,
+  could: true, would: true, should: true, will: true, also: true,
+  very: true, get: true, got: true, go: true, see: true, want: true,
+  let: true, lets: true, ok: true, yes: true, no: true, oh: true,
+  ah: true, um: true, uh: true, well: true, now: true, some: true,
+  more: true, most: true, much: true, many: true, other: true,
+  another: true, maybe: true, probably: true, basically: true,
+  mean: true, means: true, need: true, needs: true, make: true,
+  makes: true, use: true, used: true, using: true, put: true, take: true,
+  come: true, back: true, still: true, even: true, only: true, too: true,
+  off: true, re: true, ll: true, ve: true, s: true, t: true, d: true,
+  m: true, don: true, doesn: true, didn: true, isn: true, aren: true,
+  wasn: true, weren: true, couldn: true, wouldn: true, shouldn: true,
+  haven: true, hasn: true, hadn: true, won: true, bad: true, lots: true,
+  right: true, left: true, same: true, away: true, between: true,
+  each: true, first: true, every: true, normally: true, hmm: true,
+  sorry: true, please: true, something: true, anything: true,
+  nothing: true, everything: true, someone: true, anyone: true,
+  everyone: true, goes: true, gets: true, looks: true, takes: true,
+  comes: true,
 };
+
+function isMeaningfulTerm(value: string): boolean {
+  const tokens = value.toLowerCase().match(/[a-z0-9]+/g) ?? [];
+  if (!tokens.length) return false;
+  if (tokens.every((token) => GENERIC_KEY[token])) return false;
+  if (tokens.length === 1) {
+    return !GENERIC_KEY[tokens[0]!] && tokens[0]!.length >= 2;
+  }
+  // Reject scaffolding fragments such as "we still", "bar is", "be rebar".
+  if (GENERIC_KEY[tokens[0]!] || GENERIC_KEY[tokens[tokens.length - 1]!]) {
+    return false;
+  }
+  return true;
+}
 
 function cleanList(value: unknown, limit: number): string[] {
   if (!Array.isArray(value)) return [];
@@ -230,7 +289,7 @@ function normalizeMatch(value: string): string {
 function cleanKey(value: string): string | null {
   const text = value.replace(/\s+/g, " ").trim();
   if (text.length < 2 || text.length > MAX_KEY_LENGTH) return null;
-  if (GENERIC_KEY[text.toLowerCase()]) return null;
+  if (!isMeaningfulTerm(text)) return null;
   if (words(text) > 6) return null;
   if (/^\d/.test(text) && !/[A-Za-z]{2,}/.test(text)) return null;
   return text;
@@ -239,7 +298,10 @@ function cleanKey(value: string): string | null {
 function cleanEntity(value: string): string | null {
   const text = value.replace(/\s+/g, " ").trim();
   if (text.length < 2 || text.length > MAX_ENTITY_LENGTH) return null;
-  return GENERIC_KEY[text.toLowerCase()] ? null : text;
+  if (words(text) > 6) return null;
+  if (!isMeaningfulTerm(text)) return null;
+  if (/[.!?]$/.test(text) && words(text) > 2) return null;
+  return text;
 }
 
 function cleanStatement(value: string): string | null {
@@ -368,7 +430,9 @@ function validateItems(
 function validateChunkSummary(value: unknown, chunkText: string): string {
   if (typeof value !== "string") return "";
   const text = cleanSentence(value);
-  if (!text || ungroundedNumbers(text, chunkText).length) return "";
+  if (!text || words(text) < 5) return "";
+  if (!/[.!?]/.test(text) && /,/.test(text)) return "";
+  if (ungroundedNumbers(text, chunkText).length) return "";
   return text;
 }
 
@@ -388,13 +452,36 @@ function splitChunkText(text: string): [string, string] | null {
   return left && right ? [left, right] : null;
 }
 
+interface MappedChunk {
+  items: ValidatedItem[];
+  summaries: string[];
+  aliases: string[];
+}
+
+function cleanAliases(value: unknown): string[] {
+  if (!Array.isArray(value)) return [];
+  const out: string[] = [];
+  const seen = new Set<string>();
+  for (const item of value) {
+    if (typeof item !== "string") continue;
+    const alias = item.replace(/\s+/g, " ").trim().slice(0, 80);
+    if (!alias) continue;
+    const key = alias.toLowerCase();
+    if (seen.has(key)) continue;
+    seen.add(key);
+    out.push(alias);
+    if (out.length >= 8) break;
+  }
+  return out;
+}
+
 async function mapChunk(
   client: InferenceClient,
   chunkText: string,
   chunkIndex: number,
   totalChunks: number,
   depth = 0,
-): Promise<{ items: ValidatedItem[]; summaries: string[] }> {
+): Promise<MappedChunk> {
   const candidates = localCandidates(chunkText, 30);
   const messages = [
     { role: "system", content: MAP_PROMPT },
@@ -414,7 +501,11 @@ async function mapChunk(
     );
     const items = validateItems(reply.items, chunkIndex, chunkText);
     const summary = validateChunkSummary(reply.chunkSummary, chunkText);
-    return { items, summaries: summary ? [summary] : [] };
+    return {
+      items,
+      summaries: summary ? [summary] : [],
+      aliases: cleanAliases(reply.aliases),
+    };
   } catch (error) {
     if (isPreemption(error)) throw error;
     const halves = depth < 2 ? splitChunkText(chunkText) : null;
@@ -427,6 +518,7 @@ async function mapChunk(
     return {
       items: [...left.items, ...right.items],
       summaries: [...left.summaries, ...right.summaries],
+      aliases: dedupeValues([...left.aliases, ...right.aliases]).slice(0, 8),
     };
   }
 }
@@ -525,18 +617,6 @@ function selectEntities(items: ValidatedItem[], transcript: string): string[] {
     if (selected.length >= 8) break;
   }
 
-  if (selected.length < 3) {
-    for (const candidate of localCandidates(transcript, 100)) {
-      if (!/[A-Z]/.test(candidate[0] ?? "")) continue;
-      const entity = cleanEntity(candidate);
-      if (!entity || !valueGroundedInQuote(entity, transcript)) continue;
-      if (selected.some((existing) => normalizeMatch(existing) === normalizeMatch(entity))) {
-        continue;
-      }
-      selected.push(entity);
-      if (selected.length >= 8) break;
-    }
-  }
   return selected;
 }
 
@@ -560,10 +640,14 @@ function groundedTopics(
 ): string[] {
   const topics = cleanList(value, 8)
     .map((topic) => topic.trim())
-    .filter((topic) => valueGroundedInQuote(topic, transcript))
+    .filter(
+      (topic) =>
+        isMeaningfulTerm(topic) &&
+        valueGroundedInQuote(topic, transcript),
+    )
     .slice(0, 5);
   if (topics.length) return topics;
-  return fallback.slice(0, 5);
+  return fallback.filter(isMeaningfulTerm).slice(0, 5);
 }
 
 function fallbackSummary(
@@ -630,7 +714,7 @@ async function reduceNote(
     sections.push(`Existing titles (avoid duplicates):\n${evidence.existingTitles.join("\n")}`);
   }
   if (!factValues.length && !evidence.chunkSummaries.length) {
-    sections.push(`Transcript excerpt:\n${transcript.slice(0, 6_000)}`);
+    sections.push(`Conversation memory:\n${transcript.slice(0, 6_000)}`);
   }
   const user = sections.join("\n\n");
   let reply = await client.askJson<ReduceReply>(
@@ -734,10 +818,154 @@ function normalizeExtractedMetadata(
   };
 }
 
+function locateQuoteRange(
+  sectionText: string,
+  quote: string,
+  baseStart: number,
+): { startChar: number | null; endChar: number | null } {
+  const target = quote.trim();
+  if (!target) return { startChar: null, endChar: null };
+  const at = sectionText.toLowerCase().indexOf(target.toLowerCase());
+  if (at < 0) return { startChar: null, endChar: null };
+  return {
+    startChar: baseStart + at,
+    endChar: baseStart + at + target.length,
+  };
+}
+
+function sectionLabel(section: NoteSection): string {
+  const topics = section.topics.slice(0, 2).join(" · ");
+  if (topics) return topics;
+  const keys = section.keys.slice(0, 2).join(" · ");
+  if (keys) return keys;
+  const sentence = cleanSentence(section.summary.split(/[.!?]/)[0] ?? "");
+  return sentence.slice(0, 60) || section.id;
+}
+
+function buildSections(
+  mapped: Array<{ chunk: TranscriptChunk; mapped: MappedChunk }>,
+): NoteSection[] {
+  let decisionSeq = 0;
+  let questionSeq = 0;
+  const sections: NoteSection[] = [];
+  for (let index = 0; index < mapped.length; index += 1) {
+    const { chunk, mapped: result } = mapped[index]!;
+    const sectionItems = result.items;
+    const keys = selectKeys(sectionItems, chunk.text);
+    const entities = selectEntities(sectionItems, chunk.text);
+    const rawTopics = dedupeValues(
+      sectionItems
+        .filter((item) => item.kind === "topic")
+        .map((item) => cleanKey(item.value))
+        .filter((value): value is string => value !== null),
+    ).slice(0, 5);
+    const topics = groundedTopics(rawTopics, chunk.text, keys);
+    const firstSentence =
+      chunk.text.trim().split(/(?<=[.!?])\s+/).find((line) => line.length >= 40) ??
+      chunk.text.trim();
+
+    const sectionDecisions: NoteEvidence[] = [];
+    for (const item of sectionItems) {
+      if (item.kind !== "decision") continue;
+      const text = cleanStatement(item.value);
+      if (!text) continue;
+      if (sectionDecisions.some((item) => normalizeMatch(item.text) === normalizeMatch(text))) {
+        continue;
+      }
+      const quote = item.quote.replace(/\s+/g, " ").trim();
+      const range = locateQuoteRange(chunk.text, quote, chunk.start);
+      sectionDecisions.push({
+        id: `D${String(++decisionSeq).padStart(2, "0")}`,
+        text,
+        quote,
+        startChar: range.startChar,
+        endChar: range.endChar,
+      });
+    }
+    const sectionQuestions: NoteEvidence[] = [];
+    for (const item of sectionItems) {
+      if (item.kind !== "question") continue;
+      const text = cleanStatement(item.value);
+      if (!text) continue;
+      if (sectionQuestions.some((item) => normalizeMatch(item.text) === normalizeMatch(text))) {
+        continue;
+      }
+      const quote = item.quote.replace(/\s+/g, " ").trim();
+      const range = locateQuoteRange(chunk.text, quote, chunk.start);
+      sectionQuestions.push({
+        id: `Q${String(++questionSeq).padStart(2, "0")}`,
+        text,
+        quote,
+        startChar: range.startChar,
+        endChar: range.endChar,
+      });
+    }
+
+    const fallbackParts: string[] = [];
+    if (topics.length) fallbackParts.push(`Topics: ${topics.join(", ")}.`);
+    if (sectionDecisions.length) {
+      fallbackParts.push(
+        `Decisions: ${sectionDecisions
+          .slice(0, 3)
+          .map((item) => item.text)
+          .join("; ")}.`,
+      );
+    } else if (sectionQuestions.length) {
+      fallbackParts.push(
+        `Open questions: ${sectionQuestions
+          .slice(0, 3)
+          .map((item) => item.text)
+          .join("; ")}.`,
+      );
+    }
+    const summary =
+      cleanSentence(dedupeValues(result.summaries).join(" ")) ||
+      cleanSentence(
+        sectionItems.find((item) => item.kind === "fact")?.value ?? "",
+      ) ||
+      cleanSentence(fallbackParts.join(" ")) ||
+      cleanSentence(firstSentence.slice(0, 220));
+
+    sections.push({
+      id: `S${String(index + 1).padStart(2, "0")}`,
+      startChar: chunk.start,
+      endChar: chunk.end,
+      summary,
+      topics,
+      entities,
+      decisions: sectionDecisions,
+      questions: sectionQuestions,
+      keys,
+      aliases: dedupeValues(result.aliases).slice(0, 8),
+      transcript: chunk.text,
+    });
+  }
+  return sections;
+}
+
+function buildThemes(
+  title: string | null,
+  sections: NoteSection[],
+): string[] {
+  const out: string[] = [];
+  const seen = new Set<string>();
+  const add = (value: string): void => {
+    const theme = value.replace(/\s+/g, " ").trim();
+    if (!theme) return;
+    const key = theme.toLowerCase();
+    if (seen.has(key)) return;
+    seen.add(key);
+    out.push(theme);
+  };
+  if (title) add(title);
+  for (const section of sections) add(sectionLabel(section));
+  return out;
+}
+
 /**
- * Extract grounded note metadata from one transcript. One map call per chunk
- * (transcript read once) plus one compact reduce call; retries only repair
- * calls when ungrounded numbers are detected.
+ * Extract grounded note metadata from one transcript. One map call per section
+ * (transcript read once) plus one compact reduce call; all validated section
+ * items are retained in `sections` for the Conversation Book note.
  */
 export async function extractNoteMetadata(
   transcript: string,
@@ -757,12 +985,18 @@ export async function extractNoteMetadata(
       decisions: [],
       questions: [],
       keys: [],
+      themes: [],
+      sections: [],
     };
   }
 
-  const chunks = chunkTranscript(text);
+  const chunks = chunkTranscript(text, SECTION_CHARS, 0);
   const items: ValidatedItem[] = [];
   const chunkSummaries: string[] = [];
+  const mappedSections: Array<{
+    chunk: TranscriptChunk;
+    mapped: MappedChunk;
+  }> = [];
   for (const chunk of chunks) {
     options.onProgress?.({
       stage: "chunk",
@@ -772,6 +1006,7 @@ export async function extractNoteMetadata(
     const mapped = await mapChunk(client, chunk.text, chunk.index, chunks.length);
     items.push(...mapped.items);
     chunkSummaries.push(...mapped.summaries);
+    mappedSections.push({ chunk, mapped });
   }
 
   const keys = selectKeys(items, text);
@@ -799,7 +1034,18 @@ export async function extractNoteMetadata(
   };
   options.onProgress?.({ stage: "reduce" });
   const reduced = await reduceNote(client, text, evidence, options.onProgress);
-  return normalizeExtractedMetadata(reduced, evidence, text, summaryEnabled);
+  const normalized = normalizeExtractedMetadata(
+    reduced,
+    evidence,
+    text,
+    summaryEnabled,
+  );
+  const sections = buildSections(mappedSections);
+  return {
+    ...normalized,
+    themes: buildThemes(normalized.title, sections),
+    sections,
+  };
 }
 
 /** Bind an extractor to one archive root so titles can avoid duplicates. */

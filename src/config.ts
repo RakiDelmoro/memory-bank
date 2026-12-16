@@ -136,14 +136,37 @@ export const config = {
 
   /** Written answers for /api/ask; the language model is always required. */
   answerMaxTokens: numberEnv("REPARTEE_ANSWER_MAX_TOKENS", 512),
-  answerContextChars: numberEnv("REPARTEE_ANSWER_CONTEXT_CHARS", 6_000),
-  /**
-   * A query can arrive while the LLM is unloaded; a cold read measured at
-   * ~123 s, so the old 60 s deadline guaranteed a timeout. Keep the query
-   * deadline above the model-load window.
-   */
-  answerTimeoutMs: numberEnv("REPARTEE_ANSWER_TIMEOUT_MS", 180_000),
+  answerContextChars: numberEnv("REPARTEE_ANSWER_CONTEXT_CHARS", 18_000),
 
+  /**
+   * Derived retrieval cache. Markdown and transcripts remain canonical; this
+   * file can be deleted and rebuilt from the notes at any time.
+   */
+  retrievalIndexPath: resolve(
+    env(
+      "REPARTEE_RETRIEVAL_INDEX",
+      join(DATA_DIR, "index", "retrieval.sqlite"),
+    ),
+  ),
+  embeddingModel: resolve(
+    env(
+      "REPARTEE_EMBEDDING_GGUF",
+      join(
+        HOME,
+        "models",
+        "Qwen3-Embedding-0.6B-GGUF",
+        "Qwen3-Embedding-0.6B-Q8_0.gguf",
+      ),
+    ),
+  ),
+  embeddingPort: numberEnv("REPARTEE_EMBEDDING_PORT", 8084),
+  retrievalCtxSize: numberEnv("REPARTEE_RETRIEVAL_CTX", 8_192),
+  retrievalThreads: numberEnv("REPARTEE_RETRIEVAL_THREADS", 0),
+  retrievalLoadTimeoutMs: numberEnv("REPARTEE_RETRIEVAL_LOAD_TIMEOUT_MS", 180_000),
+  retrievalRequestTimeoutMs: numberEnv(
+    "REPARTEE_RETRIEVAL_REQUEST_TIMEOUT_MS",
+    120_000,
+  ),
 
   workerPollSeconds: numberEnv("REPARTEE_WORKER_POLL", 2),
 

@@ -58,6 +58,8 @@ function sameMetadata(left: Entry, right: Entry): boolean {
     JSON.stringify(left.decisions) === JSON.stringify(right.decisions) &&
     JSON.stringify(left.questions) === JSON.stringify(right.questions) &&
     JSON.stringify(left.keys) === JSON.stringify(right.keys) &&
+    JSON.stringify(left.themes ?? []) === JSON.stringify(right.themes ?? []) &&
+    JSON.stringify(left.sections ?? []) === JSON.stringify(right.sections ?? []) &&
     left.status === right.status
   );
 }
@@ -140,6 +142,8 @@ export async function reindexNotes(
         decisions: metadata.decisions,
         questions: metadata.questions,
         keys: metadata.keys,
+        themes: metadata.themes ?? (metadata.title ? [metadata.title] : []),
+        sections: metadata.sections ?? [],
         status:
           entry.status === "partial" || entry.status === "short"
             ? entry.status

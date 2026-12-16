@@ -1,4 +1,4 @@
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, test } from "bun:test";
@@ -70,6 +70,78 @@ describe("knowledge base", () => {
     expect(read.entities).toEqual(["passport"]);
     expect(read.decisions).toEqual(["Submit the form."]);
     expect(read.questions).toEqual(["Is the photo required?"]);
+  });
+
+  test("writes and reads Conversation Book sections and navigation views", () => {
+    const root = tempRoot();
+    const path = knowledgeBase.write(
+      root,
+      entry({
+        title: "Visa paperwork",
+        themes: ["Visa paperwork", "Passport photo"],
+        sections: [
+          {
+            id: "S01",
+            startChar: 0,
+            endChar: 27,
+            summary: "The speakers discuss visa paperwork.",
+            topics: ["visa", "paperwork"],
+            entities: ["passport"],
+            decisions: [
+              {
+                id: "D01",
+                text: "Submit the form.",
+                quote: "We submit the form.",
+                startChar: 0,
+                endChar: 19,
+              },
+            ],
+            questions: [
+              {
+                id: "Q01",
+                text: "Is the photo required?",
+                quote: "Is the photo required?",
+                startChar: 20,
+                endChar: 27,
+              },
+            ],
+            keys: ["visa", "paperwork"],
+            aliases: ["passport photo"],
+            transcript: "We discussed the visa paperwork.",
+          },
+        ],
+      }),
+    );
+    const raw = readFileSync(path, "utf8");
+    expect(raw).toContain("schema: 3");
+    expect(raw).toContain("# Conversation Map");
+    expect(raw).toContain("# Key Index");
+    expect(raw).toContain("# Decision Register");
+    expect(raw).toContain("# Open Questions");
+    expect(raw).toContain("# Sections");
+    expect(raw).toContain("## S01");
+    expect(raw).toContain("```text");
+    expect(raw).not.toMatch(/^# Transcript$/m);
+
+    const read = knowledgeBase.read(path);
+    expect(read.title).toBe("Visa paperwork");
+    expect(read.themes).toEqual(["Visa paperwork", "Passport photo"]);
+    expect(read.transcript).toBe("We discussed the visa paperwork.");
+    expect(read.sections).toHaveLength(1);
+    expect(read.sections?.[0]?.aliases).toEqual(["passport photo"]);
+    expect(read.sections?.[0]?.decisions[0]?.text).toBe("Submit the form.");
+    expect(read.sections?.[0]?.decisions[0]?.startChar).toBe(0);
+    expect(read.decisions).toEqual(["Submit the form."]);
+    expect(read.questions).toEqual(["Is the photo required?"]);
+
+    const row = knowledgeBase.get(root, "20261128-120000-rep01");
+    expect(row?.themes).toEqual(["Visa paperwork", "Passport photo"]);
+    expect(row?.sections).toHaveLength(1);
+    expect(row?.sections?.[0]?.id).toBe("S01");
+    expect(
+      (row?.sections?.[0] as unknown as { transcript?: string } | undefined)
+        ?.transcript,
+    ).toBeUndefined();
   });
 
   test("reads an entry written before titles existed as untitled", () => {

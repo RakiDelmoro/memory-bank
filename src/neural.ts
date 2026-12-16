@@ -12,7 +12,7 @@
 
 import * as knowledgeBase from "./knowledge-base.ts";
 import { layoutBrain } from "./brain-layout.ts";
-import type { NeuralData, NeuralLink, NeuralNode, TopicCluster } from "./types.ts";
+import type { Entry, NeuralData, NeuralLink, NeuralNode, TopicCluster } from "./types.ts";
 
 /** Shared keys needed before two conversations are considered related. */
 const MIN_SHARED_KEYS = 2;
@@ -26,11 +26,51 @@ const MIN_SHARED_KEYS = 2;
 const MIN_JACCARD = 0.05;
 /** Links per conversation, so one hub conversation cannot dominate. */
 const MAX_DEGREE = 3;
+/** Maximum representative keys per conversation drawn onto the graph. */
+const MAX_GRAPH_KEYS = 24;
 /** How many terms name a cluster. */
 const CLUSTER_TERMS = 2;
 
 function normalizeKey(key: string): string {
   return key.trim().toLowerCase();
+}
+
+/**
+ * Conversation Book sections can contain hundreds of keys across 100 KB of
+ * transcript. The graph needs a small, representative vocabulary: rank keys by
+ * how many sections mention them, then cap each conversation.
+ */
+function graphKeys(entry: Entry): string[] {
+  if (!entry.sections?.length) {
+    return entry.keys.slice(0, MAX_GRAPH_KEYS);
+  }
+  const stats = new Map<
+    string,
+    { display: string; sections: number; first: number }
+  >();
+  let order = 0;
+  for (const section of entry.sections) {
+    const seen = new Set<string>();
+    for (const key of section.keys) {
+      const normalized = normalizeKey(key);
+      if (!normalized || seen.has(normalized)) continue;
+      seen.add(normalized);
+      let item = stats.get(normalized);
+      if (!item) {
+        item = { display: key, sections: 0, first: order };
+        order += 1;
+        stats.set(normalized, item);
+      }
+      item.sections += 1;
+    }
+  }
+  return [...stats.values()]
+    .sort(
+      (left, right) =>
+        right.sections - left.sections || left.first - right.first,
+    )
+    .slice(0, MAX_GRAPH_KEYS)
+    .map((item) => item.display);
 }
 
 /** How many normalised keys two conversations have in common. */
@@ -89,6 +129,7 @@ export function neuralMap(root: string): NeuralData {
         (left.startedAt ?? "").localeCompare(right.startedAt ?? "") ||
         left.id.localeCompare(right.id),
     );
+  const keysByEntry = new Map(entries.map((entry) => [entry.id, graphKeys(entry)]));
 
   // One key node per normalised key, labelled with its most common spelling,
   // so "Galvolum" and "galvolum" are the same node.
@@ -99,7 +140,7 @@ export function neuralMap(root: string): NeuralData {
   const links: NeuralLink[] = [];
   for (const entry of entries) {
     const seen = new Set<string>();
-    for (const key of entry.keys) {
+    for (const key of keysByEntry.get(entry.id) ?? []) {
       const normalized = normalizeKey(key);
       if (!normalized || seen.has(normalized)) continue;
       seen.add(normalized);
@@ -121,7 +162,12 @@ export function neuralMap(root: string): NeuralData {
   // Topic clusters. A cluster of one conversation shares nothing with
   // anything, so it gets no colour.
   const keySets = entries.map(
-    (entry) => new Set(entry.keys.map(normalizeKey).filter(Boolean)),
+    (entry) =>
+      new Set(
+        (keysByEntry.get(entry.id) ?? [])
+          .map(normalizeKey)
+          .filter(Boolean),
+      ),
   );
   const candidates: Array<{ score: number; source: string; target: string }> = [];
   for (let i = 0; i < entries.length; i += 1) {

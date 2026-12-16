@@ -15,11 +15,18 @@ import {
 import { basename, dirname, join } from "node:path";
 import { parse as parseYaml, stringify as stringifyYaml } from "yaml";
 
+import { chunkTranscript } from "./grounding.ts";
 import { logger } from "./log.ts";
-import type { Entry, EntryRow } from "./types.ts";
+import type {
+  Entry,
+  EntryRow,
+  EntrySectionRow,
+  NoteEvidence,
+  NoteSection,
+} from "./types.ts";
 
 const log = logger("knowledge-base");
-const SCHEMA_VERSION = 1;
+const SCHEMA_VERSION = 3;
 const DATE_RE = /^\d{4}-\d{2}-\d{2}$/;
 
 export function dateFor(entry: Entry): string {
@@ -61,7 +68,96 @@ export function exists(root: string, sessionId: string): boolean {
   return find(root, sessionId) !== null;
 }
 
+function sectionLabel(section: NoteSection): string {
+  const topics = section.topics.slice(0, 2).join(" · ");
+  if (topics) return topics;
+  const keys = section.keys.slice(0, 2).join(" · ");
+  if (keys) return keys;
+  const summary = section.summary.split(/[.!?]/)[0]?.trim() ?? "";
+  return summary.slice(0, 60) || section.id;
+}
+
+function sectionTranscripts(
+  entry: Entry,
+): NoteSection[] {
+  if (entry.sections?.length) {
+    return entry.sections.map((section, index) => ({
+      ...section,
+      id: section.id || `S${String(index + 1).padStart(2, "0")}`,
+      decisions: section.decisions ?? [],
+      questions: section.questions ?? [],
+      aliases: section.aliases ?? [],
+    }));
+  }
+
+  // Legacy callers/tests may construct an Entry from only the global fields.
+  // Split its transcript into disjoint windows and attach the global card so
+  // the rendered note still has a valid complete section list.
+  const transcript = entry.transcript.trim();
+  const slices = transcript.length
+    ? chunkTranscript(transcript, 2_600, 0)
+    : [{ index: 0, text: "", start: 0, end: 0 }];
+  const decisions: NoteEvidence[] = entry.decisions.map((text, index) => ({
+    id: `D${String(index + 1).padStart(2, "0")}`,
+    text,
+    quote: "",
+    startChar: null,
+    endChar: null,
+  }));
+  const questions: NoteEvidence[] = entry.questions.map((text, index) => ({
+    id: `Q${String(index + 1).padStart(2, "0")}`,
+    text,
+    quote: "",
+    startChar: null,
+    endChar: null,
+  }));
+  return slices.map((slice, index) => ({
+    id: `S${String(index + 1).padStart(2, "0")}`,
+    startChar: slice.start,
+    endChar: slice.end,
+    summary: entry.gist || entry.summary.split("\n")[0]?.trim() || entry.title || "",
+    topics: entry.topics,
+    entities: entry.entities,
+    decisions: index === 0 ? decisions : [],
+    questions: index === 0 ? questions : [],
+    keys: entry.keys,
+    aliases: [],
+    transcript: slice.text,
+  }));
+}
+
+function sectionThemes(entry: Entry): string[] {
+  const out: string[] = [];
+  const seen = new Set<string>();
+  const add = (value: string): void => {
+    const text = value.replace(/\s+/g, " ").trim();
+    if (!text) return;
+    const key = text.toLowerCase();
+    if (seen.has(key)) return;
+    seen.add(key);
+    out.push(text);
+  };
+  if (entry.themes?.length) {
+    for (const theme of entry.themes) add(theme);
+    return out;
+  }
+  if (entry.title) add(entry.title);
+  return out;
+}
+
+function renderList(values: string[]): string {
+  return values.length ? values.join(", ") : "(none)";
+}
+
+function fenceFor(transcript: string): string {
+  const runs = transcript.match(/`+/g) ?? [];
+  const longest = runs.reduce((max, run) => Math.max(max, run.length), 0);
+  return "`".repeat(Math.max(3, longest + 1));
+}
+
 function render(entry: Entry): string {
+  const sections = sectionTranscripts(entry);
+  const themes = sectionThemes(entry);
   const meta = {
     schema: SCHEMA_VERSION,
     id: entry.id,
@@ -75,18 +171,105 @@ function render(entry: Entry): string {
     audio_bytes: entry.audioBytes,
     status: entry.status,
     created_at: entry.createdAt,
-    title: entry.title,
     gist: entry.gist,
-    topics: entry.topics,
-    entities: entry.entities,
-    decisions: entry.decisions,
-    questions: entry.questions,
-    keys: entry.keys,
+    themes,
+    section_count: sections.length,
   };
   const frontmatter = stringifyYaml(meta, { lineWidth: 0 });
+
+  const map = sections.length
+    ? sections
+        .map(
+          (section) =>
+            `- **${section.id} · ${sectionLabel(section)}**\n` +
+            `  - keys: ${renderList(section.keys)}\n` +
+            `  - summary: ${section.summary || "(none)"}`,
+        )
+        .join("\n")
+    : "- (no sections)";
+
+  const keyIndexMap = new Map<
+    string,
+    { display: string; refs: string[] }
+  >();
+  for (const section of sections) {
+    for (const term of [...section.keys, ...section.aliases]) {
+      const key = term.toLowerCase();
+      let item = keyIndexMap.get(key);
+      if (!item) {
+        item = { display: term, refs: [] };
+        keyIndexMap.set(key, item);
+      }
+      if (!item.refs.includes(section.id)) item.refs.push(section.id);
+    }
+  }
+  const keyIndex = [...keyIndexMap.values()]
+    .sort((left, right) => left.display.localeCompare(right.display))
+    .map((item) => `- ${item.display} → ${item.refs.join(", ")}`)
+    .join("\n") || "- (none)";
+
+  const decisions = sections
+    .flatMap((section) =>
+      section.decisions.map(
+        (item) => `- ${item.id} · ${item.text} → ${section.id}`,
+      ),
+    )
+    .join("\n") || "- (none)";
+  const questions = sections
+    .flatMap((section) =>
+      section.questions.map(
+        (item) => `- ${item.id} · ${item.text} → ${section.id}`,
+      ),
+    )
+    .join("\n") || "- (none)";
+
+  const sectionText = sections
+    .map((section) => {
+      const decisionLines = section.decisions.length
+        ? section.decisions
+            .map((item) => {
+              const range =
+                item.startChar !== null && item.endChar !== null
+                  ? ` (chars ${item.startChar}–${item.endChar})`
+                  : "";
+              return `- **${item.id}:** ${item.text}\n  - Quote: ${JSON.stringify(item.quote)}${range}`;
+            })
+            .join("\n")
+        : "(none)";
+      const questionLines = section.questions.length
+        ? section.questions
+            .map((item) => {
+              const range =
+                item.startChar !== null && item.endChar !== null
+                  ? ` (chars ${item.startChar}–${item.endChar})`
+                  : "";
+              return `- **${item.id}:** ${item.text}\n  - Quote: ${JSON.stringify(item.quote)}${range}`;
+            })
+            .join("\n")
+        : "(none)";
+      const fence = fenceFor(section.transcript);
+      return (
+        `## ${section.id} · ${sectionLabel(section)}\n\n` +
+        `- **Span:** chars ${section.startChar}–${section.endChar}\n` +
+        `- **Summary:** ${section.summary || "(none)"}\n` +
+        `- **Keys:** ${renderList(section.keys)}\n` +
+        `- **Aliases:** ${renderList(section.aliases)}\n` +
+        `- **Topics:** ${renderList(section.topics)}\n` +
+        `- **Entities:** ${renderList(section.entities)}\n\n` +
+        `### Decisions\n\n${decisionLines}\n\n` +
+        `### Questions\n\n${questionLines}\n\n` +
+        `### Transcript\n\n${fence}text\n${section.transcript}\n${fence}`
+      );
+    })
+    .join("\n\n");
+
   const body =
     `# Summary\n\n${entry.summary.trim()}\n\n` +
-    `# Transcript\n\n${entry.transcript.trim()}\n`;
+    `# Conversation Map\n\n${map}\n\n` +
+    `# Key Index\n\n${keyIndex}\n\n` +
+    `# Decision Register\n\n${decisions}\n\n` +
+    `# Open Questions\n\n${questions}\n\n` +
+    `# Sections\n\n${sectionText}\n`;
   return `---\n${frontmatter}---\n\n${body}`;
 }
 
@@ -124,7 +307,7 @@ export function write(
   return path;
 }
 
-function parseSections(body: string): [string, string] {
+function parseLegacySections(body: string): [string, string] {
   const text = body.replace(/^\n+/, "");
   const summaryMarker = "# Summary\n";
   const transcriptMarker = "# Transcript\n";
@@ -138,6 +321,119 @@ function parseSections(body: string): [string, string] {
     rest.slice(0, split).trim(),
     rest.slice(split + transcriptMarker.length).trim(),
   ];
+}
+
+function splitList(value: string): string[] {
+  if (!value.trim() || value.trim() === "(none)") return [];
+  return value
+    .split(",")
+    .map((item) => item.trim())
+    .filter(Boolean);
+}
+
+function readField(block: string, label: string): string {
+  const escaped = label.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  const match = block.match(
+    new RegExp(`^- \\*\\*${escaped}:\\*\\*\\s*(.*)$`, "m"),
+  );
+  return match?.[1]?.trim() ?? "";
+}
+
+function parseEvidenceBlock(
+  block: string,
+  heading: "Decisions" | "Questions",
+): NoteEvidence[] {
+  const sectionMatch = block.match(
+    new RegExp(`### ${heading}\\s*\\n([\\s\\S]*?)(?=\\n### |$)`),
+  );
+  if (!sectionMatch) return [];
+  const lines = sectionMatch[1]!.split(/\r?\n/);
+  const out: NoteEvidence[] = [];
+  for (let index = 0; index < lines.length; index += 1) {
+    const line = lines[index]!;
+    const main = line.match(/^- \*\*([DQ]\d+):\*\*\s*(.*)$/);
+    if (!main) continue;
+    let quote = "";
+    let startChar: number | null = null;
+    let endChar: number | null = null;
+    const next = lines[index + 1];
+    if (next?.trimStart().startsWith("- Quote:")) {
+      let value = next.trimStart().slice("- Quote:".length).trim();
+      const range = value.match(/ \(chars (\d+)[–-](\d+)\)$/);
+      if (range) {
+        startChar = Number(range[1]);
+        endChar = Number(range[2]);
+        value = value.slice(0, range.index).trim();
+      }
+      try {
+        const decoded = JSON.parse(value);
+        quote = typeof decoded === "string" ? decoded : value;
+      } catch {
+        quote = value.replace(/^"|"$/g, "");
+      }
+      index += 1;
+    }
+    out.push({
+      id: main[1]!,
+      text: main[2]!.trim(),
+      quote,
+      startChar,
+      endChar,
+    });
+  }
+  return out;
+}
+
+function parseSectionTranscript(block: string): string {
+  const marker = block.match(/\n### Transcript\s*\n/);
+  if (!marker || marker.index === undefined) return "";
+  const rest = block.slice(marker.index + marker[0].length);
+  const fence = rest.match(/^(`{3,})text\r?\n([\s\S]*?)\r?\n\1(?:\r?\n)?\s*$/);
+  if (!fence) return rest.trim();
+  return fence[2] ?? "";
+}
+
+function parseConversationBook(body: string): {
+  summary: string;
+  sections: NoteSection[];
+} {
+  const summaryStart = body.indexOf("# Summary");
+  let summary = "";
+  if (summaryStart >= 0) {
+    const rest = body.slice(summaryStart + "# Summary".length);
+    const nextHeading = rest.search(/\n# /);
+    summary = (nextHeading >= 0 ? rest.slice(0, nextHeading) : rest).trim();
+  }
+  const sectionsStart = body.indexOf("# Sections");
+  if (sectionsStart < 0) return { summary, sections: [] };
+  const sectionBody = body.slice(sectionsStart + "# Sections".length);
+  const headers = [...sectionBody.matchAll(/^## (S\d+)\s+·\s*(.*)$/gm)];
+  const sections: NoteSection[] = [];
+  for (let index = 0; index < headers.length; index += 1) {
+    const header = headers[index]!;
+    const start = (header.index ?? 0) + header[0].length;
+    const end =
+      index + 1 < headers.length
+        ? (headers[index + 1]!.index ?? sectionBody.length)
+        : sectionBody.length;
+    const block = sectionBody.slice(start, end);
+    const span = block.match(/^- \*\*Span:\*\* chars (\d+)[–-](\d+)/m);
+    const summaryText = readField(block, "Summary");
+    sections.push({
+      id: header[1]!,
+      startChar: Number(span?.[1] ?? 0),
+      endChar: Number(span?.[2] ?? 0),
+      summary: summaryText === "(none)" ? "" : summaryText,
+      topics: splitList(readField(block, "Topics")),
+      entities: splitList(readField(block, "Entities")),
+      decisions: parseEvidenceBlock(block, "Decisions"),
+      questions: parseEvidenceBlock(block, "Questions"),
+      keys: splitList(readField(block, "Keys")),
+      aliases: splitList(readField(block, "Aliases")),
+      transcript: parseSectionTranscript(block),
+    });
+  }
+  return { summary, sections };
 }
 
 function stringOrNull(value: unknown): string | null {
@@ -163,6 +459,20 @@ function stringList(value: unknown): string[] {
   return out;
 }
 
+function dedupeValues(values: string[]): string[] {
+  const out: string[] = [];
+  const seen = new Set<string>();
+  for (const value of values) {
+    const text = value.trim();
+    if (!text) continue;
+    const key = text.toLowerCase();
+    if (seen.has(key)) continue;
+    seen.add(key);
+    out.push(text);
+  }
+  return out;
+}
+
 export function read(path: string): Entry {
   const text = readFileSync(path, "utf8");
   if (!text.startsWith("---\n")) {
@@ -181,8 +491,8 @@ export function read(path: string): Entry {
     throw new Error(`${path}: frontmatter is not a mapping`);
   }
   const meta = Object.fromEntries(Object.entries(parsed));
-  const [summary, transcript] = parseSections(body);
-  return {
+  const schema = numberOrNull(meta.schema) ?? 1;
+  const base = {
     id: String(meta.id),
     device: String(meta.device ?? "unknown"),
     startedAt: stringOrNull(meta.started_at),
@@ -194,16 +504,57 @@ export function read(path: string): Entry {
     audioBytes: numberOrNull(meta.audio_bytes),
     status: String(meta.status ?? "transcribed"),
     createdAt: String(meta.created_at ?? ""),
-    summary,
+  };
+
+  if (schema < 3) {
+    const [summary, transcript] = parseLegacySections(body);
+    const title = stringOrNull(meta.title);
+    return {
+      ...base,
+      summary,
+      transcript,
+      // Entries written before titles existed have no `title` key.
+      title,
+      gist: stringOrNull(meta.gist) ?? "",
+      topics: stringList(meta.topics),
+      entities: stringList(meta.entities),
+      decisions: stringList(meta.decisions),
+      questions: stringList(meta.questions),
+      keys: stringList(meta.keys),
+      schema,
+      themes: title ? [title] : [],
+      sections: [],
+    };
+  }
+
+  const book = parseConversationBook(body);
+  const sections = book.sections;
+  const themes = stringList(meta.themes);
+  const title = themes[0] ?? stringOrNull(meta.title) ?? null;
+  const transcript = sections.map((section) => section.transcript).join("");
+  const topics = dedupeValues(sections.flatMap((section) => section.topics));
+  const entities = dedupeValues(sections.flatMap((section) => section.entities));
+  const decisions = dedupeValues(
+    sections.flatMap((section) => section.decisions.map((item) => item.text)),
+  );
+  const questions = dedupeValues(
+    sections.flatMap((section) => section.questions.map((item) => item.text)),
+  );
+  const keys = dedupeValues(sections.flatMap((section) => section.keys));
+  return {
+    ...base,
+    summary: book.summary,
     transcript,
-    // Entries written before titles existed have no `title` key.
-    title: stringOrNull(meta.title),
+    title,
     gist: stringOrNull(meta.gist) ?? "",
-    topics: stringList(meta.topics),
-    entities: stringList(meta.entities),
-    decisions: stringList(meta.decisions),
-    questions: stringList(meta.questions),
-    keys: stringList(meta.keys),
+    topics: topics.length ? topics : stringList(meta.topics),
+    entities: entities.length ? entities : stringList(meta.entities),
+    decisions: decisions.length ? decisions : stringList(meta.decisions),
+    questions: questions.length ? questions : stringList(meta.questions),
+    keys: keys.length ? keys : stringList(meta.keys),
+    schema,
+    themes,
+    sections,
   };
 }
 
@@ -245,8 +596,14 @@ export function entryRow(
     decisions: entry.decisions,
     questions: entry.questions,
     keys: entry.keys,
+    themes: entry.themes ?? [],
   };
-  if (includeText) row.transcript = entry.transcript;
+  if (includeText) {
+    row.transcript = entry.transcript;
+    row.sections = (entry.sections ?? []).map(
+      ({ transcript: _transcript, ...section }): EntrySectionRow => section,
+    );
+  }
   return row;
 }
 

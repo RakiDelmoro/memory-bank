@@ -40,6 +40,28 @@ export interface Transcript {
   elapsedS: number;
 }
 
+export interface NoteEvidence {
+  id: string;
+  text: string;
+  quote: string;
+  startChar: number | null;
+  endChar: number | null;
+}
+
+export interface NoteSection {
+  id: string;
+  startChar: number;
+  endChar: number;
+  summary: string;
+  topics: string[];
+  entities: string[];
+  decisions: NoteEvidence[];
+  questions: NoteEvidence[];
+  keys: string[];
+  aliases: string[];
+  transcript: string;
+}
+
 export interface Entry {
   id: string;
   device: string;
@@ -71,6 +93,25 @@ export interface Entry {
    * anchors: a summary can drop a name, a key list should not.
    */
   keys: string[];
+  /** Schema version of the source Markdown note. */
+  schema?: number;
+  /** Multi-topic display labels; title is the first theme. */
+  themes?: string[];
+  /** Complete Conversation Book sections (schema v3). */
+  sections?: NoteSection[];
+}
+
+export interface EntrySectionRow {
+  id: string;
+  startChar: number;
+  endChar: number;
+  summary: string;
+  topics: string[];
+  entities: string[];
+  decisions: NoteEvidence[];
+  questions: NoteEvidence[];
+  keys: string[];
+  aliases: string[];
 }
 
 export interface EntryRow {
@@ -95,23 +136,9 @@ export interface EntryRow {
   questions: string[];
   transcript?: string;
   keys: string[];
-}
-
-export interface SearchHit {
-  id: string;
-  path: string | null;
-  device: string | null;
-  started_at: string | null;
-  duration_s: number | null;
-  kind: string;
-  seq: number;
-  segment_id: number;
-  start_s: number | null;
-  end_s: number | null;
-  snippet: string;
-  text: string;
-  score: number;
-  matched_by: string;
+  themes: string[];
+  /** Section metadata for Conversation Book notes; transcript is sliced client-side. */
+  sections?: EntrySectionRow[];
 }
 
 /** What `/api/ask` answers with. */
@@ -128,6 +155,10 @@ export interface AskResult {
   backtracks: number;
   /** True when no conversation answered the question. */
   exhausted: boolean;
+  /** Whether the memories directly answer, only relate, or do not support the question. */
+  verdict?: "direct" | "related" | "unrelated";
+  /** The query interpretation used during retrieval. */
+  interpretation?: string;
 }
 
 /** A conversation, or a search key and the conversations that mention it. */
