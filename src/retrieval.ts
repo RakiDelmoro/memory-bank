@@ -69,11 +69,13 @@ const QUERY_EXPANSION_PROMPT =
   "Rewrite a question for searching a personal archive of recorded conversations. " +
   "Do not answer the question. Correct likely spelling or speech-to-text mistakes in " +
   "ordinary words (for example fixature -> fixture), expand abbreviations and synonyms, " +
-  "and preserve important names, numbers, and dates. Do not assume a medical, clinical, " +
-  "or highly technical domain unless the question names one; prefer everyday object and " +
-  "material readings for misspellings. Return JSON with a one-sentence interpretation " +
-  "and 4-12 concise search terms or phrases, including the original wording and likely " +
-  "variants. Do not invent facts, names, or decisions.";
+  "and preserve important names, numbers, and dates. Speech-to-text often swaps vowels " +
+  "or drops letters in tool and material names; include the likely corrected spelling " +
+  "alongside the original wording. Do not assume a medical, clinical, or highly technical " +
+  "domain unless the question names one, and prefer everyday physical-object readings " +
+  "over invented person names for unclear words. Return JSON with a one-sentence " +
+  "interpretation and 4-12 concise search terms or phrases, including the original " +
+  "wording and likely variants. Do not invent facts, names, or decisions.";
 
 /**
  * Qwen3-Embedding is instruction-aware; the model card recommends an
@@ -90,9 +92,11 @@ const REFINE_PROMPT =
   "for finding the actual answer elsewhere in the archive. Keep the question's subject " +
   "and topic fixed: do not replace it with a different topic mentioned in a memory. " +
   "Ignore memories that merely discuss the assistant, the knowledge base, searching, " +
-  "queries, or testing the system. Include synonyms, broader category words, and topic " +
-  "phrases for the original subject. Do not answer the question. Return JSON with " +
-  "terms only.";
+  "queries, or testing the system. If the question's word is a spelling or " +
+  "speech-to-text near-miss for a word that appears in the memories, treat the memory " +
+  "word as the intended subject and return its spelling and synonyms. Include synonyms, " +
+  "broader category words, and topic phrases for the original subject. Do not answer " +
+  "the question. Return JSON with terms only.";
 
 const VERIFY_PROMPT =
   "You classify numbered transcript memories against a question. Use the question " +
@@ -112,7 +116,9 @@ const VERIFY_PROMPT =
   "decision is not itself a decision unless a memory explicitly states that none was " +
   "made. Treat a memory as related when it discusses options or decisions in the same " +
   "broad topic, even if it does not use the exact object name from the question or the " +
-  "question has a misspelled/approximate term. For related, cite every memory with " +
+  "question has a misspelled/approximate term. A spelling or speech-to-text near-miss " +
+  "for an ordinary object, tool, or material in a memory is the same subject; do not " +
+  "dismiss it as a different word or name. For related, cite every memory with " +
   "substantive adjacent content, not only the closest wording. Return evidence as " +
   "1-based memory numbers; use an empty list for unrelated. Give one short reason.";
 
@@ -706,7 +712,12 @@ export class HybridRetriever {
       log.warn("query expansion failed; continuing with the original wording");
       expansion = { interpretation: trimmed, terms: [] };
     }
-    const terms = dedupeTerms([trimmed, ...expansion.terms]);
+    const corrections = this.index.suggestCorrections(trimmed);
+    const expansionTerms = dedupeTerms([...expansion.terms, ...corrections]);
+    const terms = dedupeTerms([trimmed, ...expansionTerms]);
+    const correctionNote = corrections.length
+      ? ` Archive spelling correction: ${corrections.join(", ")}.`
+      : "";
     log.debug(
       `expanded "${trimmed}" -> "${expansion.interpretation}" terms=[${terms.join(", ")}]`,
     );
@@ -714,7 +725,10 @@ export class HybridRetriever {
     // Embed the original question with the model's recommended query
     // instruction. A model-generated interpretation must not overwrite the
     // user's words before semantic recall.
-    let activeExpansion = expansion;
+    let activeExpansion: QueryExpansion = {
+      interpretation: `${expansion.interpretation}${correctionNote}`,
+      terms: expansionTerms,
+    };
     let excerpts = this.selectExcerpts(
       terms,
       await this.embedQuery(trimmed),
@@ -729,7 +743,7 @@ export class HybridRetriever {
         backtracks: 0,
         exhausted: true,
         verdict: "unrelated",
-        interpretation: expansion.interpretation,
+        interpretation: activeExpansion.interpretation,
       };
     }
 
@@ -769,13 +783,13 @@ export class HybridRetriever {
         );
         activeExpansion = {
           interpretation:
-            `${expansion.interpretation || trimmed} — also search: ` +
+            `${activeExpansion.interpretation || trimmed} — also search: ` +
             refinedTerms.join(", "),
-          terms: dedupeTerms([...expansion.terms, ...refinedTerms]),
+          terms: dedupeTerms([...expansionTerms, ...refinedTerms]),
         };
         const retryTerms = dedupeTerms([
           trimmed,
-          ...expansion.terms,
+          ...expansionTerms,
           ...refinedTerms,
         ]);
         const retryExcerpts = this.selectExcerpts(

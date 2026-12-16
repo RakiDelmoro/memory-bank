@@ -229,6 +229,30 @@ describe("retrieval index", () => {
     }
   });
 
+  test("corrects speech-to-text near-misses against indexed vocabulary", async () => {
+    const root = tempRoot();
+    writeEntry(
+      root,
+      lightingEntry({
+        transcript: "We chose blind rivets for the I beam. Blind rivets replaced the screws.",
+        summary: "",
+        gist: "",
+        topics: [],
+        entities: [],
+        decisions: [],
+        questions: [],
+        keys: [],
+      }),
+    );
+    const index = new RetrievalIndex(join(root, "retrieval.sqlite"));
+    try {
+      await index.sync(knowledgeBase.walk(root), null);
+      expect(index.suggestCorrections("What we talk about the revits?")).toContain("rivets");
+    } finally {
+      index.close();
+    }
+  });
+
   test("quotes FTS terms and computes cosine similarity", () => {
     expect(buildFtsQuery(["lighting", "diffuse fixture", 'OR "'])).toContain(
       '"lighting"',

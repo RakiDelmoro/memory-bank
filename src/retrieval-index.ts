@@ -283,6 +283,27 @@ function normalizeFtsTokens(value: string): string[] {
   );
 }
 
+function editDistance(left: string, right: string, limit: number): number {
+  if (Math.abs(left.length - right.length) > limit) return limit + 1;
+  let previous = Array.from({ length: right.length + 1 }, (_, index) => index);
+  for (let leftIndex = 1; leftIndex <= left.length; leftIndex += 1) {
+    const current = [leftIndex];
+    let rowMinimum = leftIndex;
+    for (let rightIndex = 1; rightIndex <= right.length; rightIndex += 1) {
+      const value = Math.min(
+        previous[rightIndex]! + 1,
+        current[rightIndex - 1]! + 1,
+        previous[rightIndex - 1]! + (left[leftIndex - 1] === right[rightIndex - 1] ? 0 : 1),
+      );
+      current.push(value);
+      if (value < rowMinimum) rowMinimum = value;
+    }
+    if (rowMinimum > limit) return limit + 1;
+    previous = current;
+  }
+  return previous[right.length]!;
+}
+
 /**
  * Build a safe FTS5 query from plain search terms. Each term is quoted so a
  * user cannot inject FTS operators, and multi-word terms are searched both as
@@ -310,6 +331,7 @@ export function buildFtsQuery(terms: string[]): string {
 export class RetrievalIndex {
   private readonly db: Database;
   private closed = false;
+  private vocabulary: Map<string, number> | null = null;
 
   constructor(path: string) {
     mkdirSync(dirname(path), { recursive: true });
@@ -453,6 +475,8 @@ export class RetrievalIndex {
       }
     }
 
+    if (indexed || removed) this.vocabulary = null;
+
     return {
       indexed,
       removed,
@@ -460,6 +484,51 @@ export class RetrievalIndex {
       embedded,
       chunks: this.chunkCount(),
     };
+  }
+
+  /**
+   * Correct unknown question words against the indexed text. This catches
+   * speech-to-text near-misses ("revits" -> "rivets") that lexical FTS cannot
+   * match and small models often reinterpret as invented names.
+   */
+  suggestCorrections(question: string): string[] {
+    if (!this.vocabulary) {
+      const counts = new Map<string, number>();
+      const rows = this.db
+        .query("SELECT text, context FROM chunks")
+        .all() as Array<{ text: string; context: string }>;
+      for (const row of rows) {
+        for (const token of (row.text + " " + row.context).toLowerCase().match(/[\p{L}\p{N}]+/gu) ?? []) {
+          if (token.length > 2) counts.set(token, (counts.get(token) ?? 0) + 1);
+        }
+      }
+      this.vocabulary = counts;
+    }
+    const suggestions = new Set<string>();
+    for (const token of question.toLowerCase().match(/[\p{L}\p{N}]+/gu) ?? []) {
+      if (token.length < 4 || FTS_STOPWORDS[token] || this.vocabulary.has(token)) {
+        continue;
+      }
+      const limit = token.length >= 6 ? 2 : 1;
+      let best: { word: string; count: number; distance: number } | null = null;
+      for (const [word, count] of this.vocabulary) {
+        if (Math.abs(word.length - token.length) > limit) continue;
+        const distance = editDistance(token, word, limit);
+        if (distance > limit) continue;
+        if (
+          !best ||
+          distance < best.distance ||
+          (distance === best.distance && count > best.count) ||
+          (distance === best.distance && count === best.count && word < best.word)
+        ) {
+          best = { word, count, distance };
+        }
+      }
+      if (best && (best.distance <= 1 || best.count >= 2)) {
+        suggestions.add(best.word);
+      }
+    }
+    return [...suggestions];
   }
 
   chunkCount(): number {
