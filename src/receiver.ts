@@ -307,6 +307,8 @@ interface Session {
   rate: number;
   channels: number;
   bits: number;
+  /** Sample offset the device resumed from; our file starts at local zero. */
+  baseSample: number;
   received: number;
   lastActivity: number;
   lastReport: number;
@@ -454,51 +456,63 @@ export class IngestServer {
 
       const existing = this.sessions.get(key);
       if (existing?.finalized) {
-        await this.sendAck(link, start.sessionId, existing.received, true);
+        await this.sendAck(
+          link,
+          start.sessionId,
+          existing.baseSample + existing.received,
+          true,
+        );
         this.current = null;
         return;
       }
       if (existing?.active) {
-        if (start.firstSample > existing.received) {
+        const acknowledged = existing.baseSample + existing.received;
+        if (start.firstSample > acknowledged) {
           log.error(
-            `reject duplicate START gap for ${key}: first=${start.firstSample} received=${existing.received}`,
+            `reject duplicate START gap for ${key}: first=${start.firstSample} received=${acknowledged}`,
           );
           return;
         }
-        if (start.firstSample < existing.received) {
-          const offset = 44 + start.firstSample * (existing.channels * existing.bits) / 8;
+        if (start.firstSample < acknowledged) {
+          const local = Math.max(0, start.firstSample - existing.baseSample);
+          const offset = 44 + local * (existing.channels * existing.bits) / 8;
           ftruncateSync(existing.fd, offset);
-          existing.received = start.firstSample;
+          existing.received = local;
         }
         existing.active = true;
         existing.lastActivity = performance.now();
         this.current = existing;
-        await this.sendAck(link, start.sessionId, existing.received);
-        return;
-      }
-      if (existing) {
-        if (start.firstSample > existing.received) {
-          log.error(
-            `reject START resume gap for ${key}: first=${start.firstSample} received=${existing.received}`,
-          );
-          return;
-        }
-        const offset = 44 + start.firstSample * (existing.channels * existing.bits) / 8;
-        ftruncateSync(existing.fd, offset);
-        existing.received = start.firstSample;
-        existing.active = true;
-        existing.lastActivity = performance.now();
-        this.current = existing;
-        await this.sendAck(link, start.sessionId, existing.received);
-        return;
-      }
-
-      if (start.firstSample !== 0) {
-        log.error(
-          `reject START gap for new session ${key}: first=${start.firstSample}`,
+        await this.sendAck(
+          link,
+          start.sessionId,
+          existing.baseSample + existing.received,
         );
         return;
       }
+      if (existing) {
+        const acknowledged = existing.baseSample + existing.received;
+        if (start.firstSample > acknowledged) {
+          log.error(
+            `reject START resume gap for ${key}: first=${start.firstSample} received=${acknowledged}`,
+          );
+          return;
+        }
+        const local = Math.max(0, start.firstSample - existing.baseSample);
+        const offset = 44 + local * (existing.channels * existing.bits) / 8;
+        ftruncateSync(existing.fd, offset);
+        existing.received = local;
+        existing.active = true;
+        existing.lastActivity = performance.now();
+        this.current = existing;
+        await this.sendAck(
+          link,
+          start.sessionId,
+          existing.baseSample + existing.received,
+        );
+        return;
+      }
+
+      const baseSample = start.firstSample;
       const path = recordingPath(this.outDir, start.deviceId);
       const fd = openSync(path, "w+");
       writeSync(
@@ -516,6 +530,7 @@ export class IngestServer {
         rate: start.rate,
         channels: start.channels,
         bits: start.bits,
+        baseSample,
         received: 0,
         lastActivity: performance.now(),
         lastReport: 0,
@@ -524,8 +539,12 @@ export class IngestServer {
       };
       this.sessions.set(key, session);
       this.current = session;
-      log.info(`new recording ${path}`);
-      await this.sendAck(link, start.sessionId, 0);
+      log.info(
+        baseSample
+          ? `new recording ${path} (resumed at sample ${baseSample}; capturing from here)`
+          : `new recording ${path}`,
+      );
+      await this.sendAck(link, start.sessionId, baseSample);
       return;
     }
 
@@ -554,7 +573,11 @@ export class IngestServer {
           `recording ${session.path}: ${(session.received / session.rate).toFixed(1)} s, ${session.received} samples`,
         );
       }
-      await this.sendAck(link, session.sessionId, session.received);
+      await this.sendAck(
+        link,
+        session.sessionId,
+        session.baseSample + session.received,
+      );
       return;
     }
 
@@ -587,17 +610,18 @@ export class IngestServer {
         log.error(`END for unknown session ${sessionId.toString(16)}`);
         return;
       }
+      const acknowledged = session.baseSample + session.received;
       if (session.finalized) {
-        await this.sendAck(link, sessionId, session.received, true);
+        await this.sendAck(link, sessionId, acknowledged, true);
         return;
       }
-      if (session.received !== totalSamples) {
+      if (acknowledged !== totalSamples) {
         log.warn(
-          `END total ${totalSamples} disagrees with received ${session.received}`,
+          `END total ${totalSamples} disagrees with received ${acknowledged}`,
         );
       }
       this.finalize(session);
-      await this.sendAck(link, sessionId, session.received, true);
+      await this.sendAck(link, sessionId, acknowledged, true);
       return;
     }
 

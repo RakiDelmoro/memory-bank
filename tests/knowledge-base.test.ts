@@ -105,6 +105,21 @@ describe("knowledge base", () => {
                 endChar: 27,
               },
             ],
+            reflections: [
+              {
+                id: "R01-01",
+                kind: "direct",
+                question: "What must be submitted for the visa paperwork?",
+                answer: "Submit the form.",
+                evidence: [
+                  {
+                    quote: "We submit the form.",
+                    startChar: 0,
+                    endChar: 19,
+                  },
+                ],
+              },
+            ],
             keys: ["visa", "paperwork"],
             aliases: ["passport photo"],
             transcript: "We discussed the visa paperwork.",
@@ -113,7 +128,10 @@ describe("knowledge base", () => {
       }),
     );
     const raw = readFileSync(path, "utf8");
-    expect(raw).toContain("schema: 3");
+    expect(raw).toContain("schema: 4");
+    expect(raw).toContain("reflection_count: 1");
+    expect(raw).toContain("### Reflections");
+    expect(raw).toContain("R01-01 · direct");
     expect(raw).toContain("# Conversation Map");
     expect(raw).toContain("# Key Index");
     expect(raw).toContain("# Decision Register");
@@ -131,6 +149,15 @@ describe("knowledge base", () => {
     expect(read.sections?.[0]?.aliases).toEqual(["passport photo"]);
     expect(read.sections?.[0]?.decisions[0]?.text).toBe("Submit the form.");
     expect(read.sections?.[0]?.decisions[0]?.startChar).toBe(0);
+    expect(read.sections?.[0]?.reflections?.[0]).toEqual({
+      id: "R01-01",
+      kind: "direct",
+      question: "What must be submitted for the visa paperwork?",
+      answer: "Submit the form.",
+      evidence: [
+        { quote: "We submit the form.", startChar: 0, endChar: 19 },
+      ],
+    });
     expect(read.decisions).toEqual(["Submit the form."]);
     expect(read.questions).toEqual(["Is the photo required?"]);
 

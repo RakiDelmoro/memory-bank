@@ -181,6 +181,83 @@ describe("titles", () => {
     expect(meta.themes).toContain("uplift");
   });
 
+  test("keeps grounded self-contained reflections and drops bad ones", async () => {
+    const transcript =
+      "We discussed wind uplift on the west wall and a washer. " +
+      "The team decided to use a central bolt and washer. " +
+      "Can the washer resist the full load?";
+    const mock = {
+      askJson: async (_messages: unknown[], _max: number, schema: { name: string }) => {
+        if (schema.name === "chunk_extraction") {
+          return {
+            chunkSummary: "Wind uplift and anchoring are discussed.",
+            aliases: ["west wall anchoring"],
+            items: [],
+            reflections: [
+              {
+                kind: "direct",
+                question: "What did the team decide about anchoring the west wall?",
+                answer:
+                  'Use a central bolt and washer. "decided to use a central bolt and washer"',
+                quotes: ["decided to use a central bolt and washer"],
+              },
+              {
+                kind: "consolidated",
+                question: "Which hardware anchors the west wall against wind uplift?",
+                answer: "A central bolt and washer.",
+                quotes: [
+                  "wind uplift on the west wall and a washer",
+                  "decided to use a central bolt and washer",
+                ],
+              },
+              {
+                kind: "direct",
+                question: "What did they decide?",
+                answer: "Use a central bolt and washer.",
+                quotes: ["decided to use a central bolt and washer"],
+              },
+              {
+                kind: "direct",
+                question: "How many bolts were decided for the west wall?",
+                answer: "Use 42 bolts and a washer.",
+                quotes: ["decided to use a central bolt and washer"],
+              },
+              {
+                kind: "entity",
+                question: "What fastener holds the washer on the west wall?",
+                answer:
+                  "The team decided to use a central bolt and washer, not something else.",
+                quotes: ["decided to use a central bolt and washer."],
+              },
+            ],
+          };
+        }
+        return {
+          summary: "Wind uplift on the west wall was discussed.",
+          gist: "The team decides how to anchor the west wall.",
+          titles: ["West-wall wind uplift anchoring"],
+          topics: ["uplift"],
+        };
+      },
+    } as unknown as InferenceClient;
+    const meta = await extractNoteMetadata(transcript, mock);
+    const reflections = meta.sections?.[0]?.reflections ?? [];
+    expect(reflections).toHaveLength(2);
+    expect(reflections[0]).toMatchObject({
+      id: "R01-01",
+      kind: "direct",
+      question: "What did the team decide about anchoring the west wall?",
+      answer: "Use a central bolt and washer.",
+    });
+    expect(reflections[0]?.evidence[0]?.quote).toBe(
+      "decided to use a central bolt and washer",
+    );
+    expect(reflections[0]?.evidence[0]?.startChar).toBeGreaterThanOrEqual(0);
+    expect(reflections[1]?.kind).toBe("consolidated");
+    expect(reflections[1]?.evidence).toHaveLength(2);
+    expect(reflections.every((item) => !/\bthey\b/i.test(item.question))).toBe(true);
+  });
+
   test("drops pronoun noise and keyword-list summaries", async () => {
     const transcript =
       "We talk about the flat bar. It is not good. So we need an angle bar for the beam.";

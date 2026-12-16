@@ -1,6 +1,6 @@
 # datasets and model weights
 data/
-knowledge-base/
+memories/
 models/
 samples/
 vendor/

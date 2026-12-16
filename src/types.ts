@@ -48,6 +48,23 @@ export interface NoteEvidence {
   endChar: number | null;
 }
 
+export interface NoteQuote {
+  quote: string;
+  startChar: number | null;
+  endChar: number | null;
+}
+
+export type ReflectionKind = "direct" | "consolidated" | "entity";
+
+/** A grounded, self-contained question/answer pair used as a retrieval cue. */
+export interface NoteReflection {
+  id: string;
+  kind: ReflectionKind;
+  question: string;
+  answer: string;
+  evidence: NoteQuote[];
+}
+
 export interface NoteSection {
   id: string;
   startChar: number;
@@ -57,6 +74,7 @@ export interface NoteSection {
   entities: string[];
   decisions: NoteEvidence[];
   questions: NoteEvidence[];
+  reflections?: NoteReflection[];
   keys: string[];
   aliases: string[];
   transcript: string;
@@ -110,6 +128,7 @@ export interface EntrySectionRow {
   entities: string[];
   decisions: NoteEvidence[];
   questions: NoteEvidence[];
+  reflections?: NoteReflection[];
   keys: string[];
   aliases: string[];
 }

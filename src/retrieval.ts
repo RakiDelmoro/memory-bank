@@ -525,6 +525,10 @@ export class HybridRetriever {
       : [];
     const lexicalChunks = this.index.getChunks(lexicalHits.map((hit) => hit.id));
     const vectorChunks = this.index.getChunks(vectorHits.map((hit) => hit.id));
+    const reflectionLexicalHits = this.index.searchReflectionLexical(terms, 120);
+    const reflectionVectorHits = queryVector
+      ? this.index.searchReflectionVector(queryVector, 120)
+      : [];
 
     interface ChunkStat {
       score: number;
@@ -539,8 +543,8 @@ export class HybridRetriever {
     const legacyConversationStats = new Map<string, ConversationStat>();
     const isSectionChunk = (chunk: IndexedChunk): boolean =>
       chunk.context.includes("\nSection: ");
-    const add = (chunk: IndexedChunk, rank: number): void => {
-      const increment = 1 / (60 + rank + 1);
+    const add = (chunk: IndexedChunk, rank: number, weight = 1): void => {
+      const increment = weight / (60 + rank + 1);
       let chunkStat = chunkStats.get(chunk.id);
       if (!chunkStat) {
         chunkStat = { score: 0, firstRank: rank, chunk };
@@ -562,6 +566,24 @@ export class HybridRetriever {
     for (let rank = 0; rank < vectorChunks.length; rank += 1) {
       add(vectorChunks[rank]!, rank);
     }
+    // Reflections are pre-written questions in the user's query language.
+    // One strong reflection match should be able to lift its parent section,
+    // but still counts once per channel so duplicate reflections cannot stack.
+    const addReflectionHits = (hits: Array<{ id: number }>): void => {
+      const seen = new Set<number>();
+      const ids: number[] = [];
+      for (const hit of hits) {
+        if (seen.has(hit.id)) continue;
+        seen.add(hit.id);
+        ids.push(hit.id);
+      }
+      const chunks = this.index.getChunks(ids);
+      for (let rank = 0; rank < chunks.length; rank += 1) {
+        add(chunks[rank]!, rank, 1.5);
+      }
+    };
+    addReflectionHits(reflectionLexicalHits);
+    addReflectionHits(reflectionVectorHits);
 
     const perExcerptBudget = Math.max(
       800,

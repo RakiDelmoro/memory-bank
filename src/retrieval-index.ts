@@ -49,6 +49,7 @@ interface SyncStats {
   unchanged: number;
   embedded: number;
   chunks: number;
+  reflections: number;
 }
 
 interface DocumentRow {
@@ -75,9 +76,30 @@ interface ChunkForEmbeddingRow {
   text: string;
 }
 
+interface ReflectionForEmbeddingRow {
+  id: number;
+  question: string;
+  answer: string;
+}
+
 interface VectorRow {
   id: number;
   embedding: Uint8Array;
+}
+
+interface ReflectionVectorRow {
+  chunk_id: number;
+  embedding: Uint8Array;
+}
+
+interface IndexedReflection {
+  conversationId: string;
+  sectionOrdinal: number;
+  ordinal: number;
+  reflectionId: string;
+  kind: string;
+  question: string;
+  answer: string;
 }
 
 function encodeVector(vector: number[]): Uint8Array {
@@ -200,6 +222,31 @@ function chunksForEntry(entry: Entry): IndexedChunk[] {
   }));
 }
 
+function reflectionsForEntry(entry: Entry): IndexedReflection[] {
+  if (!entry.sections?.length) return [];
+  const out: IndexedReflection[] = [];
+  let sectionOrdinal = 0;
+  for (const section of entry.sections) {
+    if (!section.transcript.trim()) continue;
+    let ordinal = 0;
+    for (const reflection of section.reflections ?? []) {
+      if (!reflection.question.trim() || !reflection.answer.trim()) continue;
+      out.push({
+        conversationId: entry.id,
+        sectionOrdinal,
+        ordinal,
+        reflectionId: reflection.id,
+        kind: reflection.kind,
+        question: reflection.question,
+        answer: reflection.answer,
+      });
+      ordinal += 1;
+    }
+    sectionOrdinal += 1;
+  }
+  return out;
+}
+
 const SCHEMA = `
 PRAGMA foreign_keys = ON;
 PRAGMA journal_mode = WAL;
@@ -253,6 +300,52 @@ CREATE TRIGGER IF NOT EXISTS chunks_au AFTER UPDATE ON chunks BEGIN
   VALUES ('delete', old.id, old.context, old.text);
   INSERT INTO chunks_fts(rowid, context, text)
   VALUES (new.id, new.context, new.text);
+END;
+
+CREATE TABLE IF NOT EXISTS reflections (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  chunk_id INTEGER NOT NULL REFERENCES chunks(id) ON DELETE CASCADE,
+  conversation_id TEXT NOT NULL REFERENCES documents(id) ON DELETE CASCADE,
+  ordinal INTEGER NOT NULL,
+  reflection_id TEXT NOT NULL,
+  kind TEXT NOT NULL,
+  question TEXT NOT NULL,
+  answer TEXT NOT NULL,
+  embedding BLOB,
+  embedding_model TEXT NOT NULL DEFAULT '',
+  UNIQUE(chunk_id, ordinal)
+);
+
+CREATE INDEX IF NOT EXISTS reflections_chunk_idx
+  ON reflections(chunk_id);
+
+CREATE INDEX IF NOT EXISTS reflections_conversation_idx
+  ON reflections(conversation_id);
+
+CREATE VIRTUAL TABLE IF NOT EXISTS reflections_fts USING fts5(
+  question,
+  answer,
+  content='reflections',
+  content_rowid='id',
+  tokenize='porter unicode61'
+);
+
+CREATE TRIGGER IF NOT EXISTS reflections_ai AFTER INSERT ON reflections BEGIN
+  INSERT INTO reflections_fts(rowid, question, answer)
+  VALUES (new.id, new.question, new.answer);
+END;
+
+CREATE TRIGGER IF NOT EXISTS reflections_ad AFTER DELETE ON reflections BEGIN
+  INSERT INTO reflections_fts(reflections_fts, rowid, question, answer)
+  VALUES ('delete', old.id, old.question, old.answer);
+END;
+
+CREATE TRIGGER IF NOT EXISTS reflections_au
+AFTER UPDATE OF question, answer ON reflections BEGIN
+  INSERT INTO reflections_fts(reflections_fts, rowid, question, answer)
+  VALUES ('delete', old.id, old.question, old.answer);
+  INSERT INTO reflections_fts(rowid, question, answer)
+  VALUES (new.id, new.question, new.answer);
 END;
 `;
 
@@ -346,6 +439,7 @@ export class RetrievalIndex {
   }
 
   private deleteConversation(id: string): void {
+    this.db.query("DELETE FROM reflections WHERE conversation_id = ?").run(id);
     this.db.query("DELETE FROM chunks WHERE conversation_id = ?").run(id);
     this.db.query("DELETE FROM documents WHERE id = ?").run(id);
   }
@@ -388,6 +482,11 @@ export class RetrievalIndex {
          (conversation_id, ordinal, start_char, end_char, text, context)
        VALUES (?, ?, ?, ?, ?, ?)`,
     );
+    const insertReflection = this.db.query(
+      `INSERT INTO reflections
+         (chunk_id, conversation_id, ordinal, reflection_id, kind, question, answer)
+       VALUES (?, ?, ?, ?, ?, ?, ?)`,
+    );
 
     for (const { path, entry } of entries) {
       seen.add(entry.id);
@@ -404,6 +503,7 @@ export class RetrievalIndex {
       }
 
       const chunks = chunksForEntry(entry);
+      const reflections = reflectionsForEntry(entry);
       this.db.transaction(() => {
         this.deleteConversation(entry.id);
         upsertDocument.run(
@@ -414,14 +514,29 @@ export class RetrievalIndex {
           entry.title,
           entry.startedAt,
         );
+        const chunkIds = new Map<number, number>();
         for (const chunk of chunks) {
-          insertChunk.run(
+          const result = insertChunk.run(
             chunk.conversationId,
             chunk.ordinal,
             chunk.start,
             chunk.end,
             chunk.text,
             chunk.context,
+          );
+          chunkIds.set(chunk.ordinal, Number(result.lastInsertRowid));
+        }
+        for (const reflection of reflections) {
+          const chunkId = chunkIds.get(reflection.sectionOrdinal);
+          if (!chunkId) continue;
+          insertReflection.run(
+            chunkId,
+            reflection.conversationId,
+            reflection.ordinal,
+            reflection.reflectionId,
+            reflection.kind,
+            reflection.question,
+            reflection.answer,
           );
         }
       })();
@@ -473,6 +588,47 @@ export class RetrievalIndex {
         })();
         embedded += batch.length;
       }
+
+      const missingReflections = this.db
+        .query(
+          `SELECT id, question, answer
+           FROM reflections
+           WHERE embedding IS NULL OR embedding_model != ?
+           ORDER BY id`,
+        )
+        .all(embedder.name) as ReflectionForEmbeddingRow[];
+      const updateReflection = this.db.query(
+        "UPDATE reflections SET embedding = ?, embedding_model = ? WHERE id = ?",
+      );
+      for (
+        let offset = 0;
+        offset < missingReflections.length;
+        offset += batchSize
+      ) {
+        const batch = missingReflections.slice(offset, offset + batchSize);
+        const vectors = await embedder.embed(
+          batch.map((reflection) => `${reflection.question}\n\n${reflection.answer}`),
+        );
+        if (vectors.length !== batch.length) {
+          throw new Error(
+            `embedder returned ${vectors.length} vectors for ${batch.length} reflections`,
+          );
+        }
+        this.db.transaction(() => {
+          for (let index = 0; index < batch.length; index += 1) {
+            const vector = vectors[index];
+            if (!vector || !vector.length) {
+              throw new Error("embedder returned an empty vector");
+            }
+            updateReflection.run(
+              encodeVector(vector),
+              embedder.name,
+              batch[index]!.id,
+            );
+          }
+        })();
+        embedded += batch.length;
+      }
     }
 
     if (indexed || removed) this.vocabulary = null;
@@ -483,6 +639,7 @@ export class RetrievalIndex {
       unchanged,
       embedded,
       chunks: this.chunkCount(),
+      reflections: this.reflectionCount(),
     };
   }
 
@@ -499,6 +656,16 @@ export class RetrievalIndex {
         .all() as Array<{ text: string; context: string }>;
       for (const row of rows) {
         for (const token of (row.text + " " + row.context).toLowerCase().match(/[\p{L}\p{N}]+/gu) ?? []) {
+          if (token.length > 2) counts.set(token, (counts.get(token) ?? 0) + 1);
+        }
+      }
+      const reflectionRows = this.db
+        .query("SELECT question, answer FROM reflections")
+        .all() as Array<{ question: string; answer: string }>;
+      for (const row of reflectionRows) {
+        for (const token of `${row.question} ${row.answer}`
+          .toLowerCase()
+          .match(/[\p{L}\p{N}]+/gu) ?? []) {
           if (token.length > 2) counts.set(token, (counts.get(token) ?? 0) + 1);
         }
       }
@@ -545,6 +712,13 @@ export class RetrievalIndex {
     return row?.count ?? 0;
   }
 
+  reflectionCount(): number {
+    const row = this.db
+      .query("SELECT COUNT(*) AS count FROM reflections")
+      .get() as { count: number } | null;
+    return row?.count ?? 0;
+  }
+
   searchLexical(terms: string[], limit = 50): LexicalHit[] {
     const ftsQuery = buildFtsQuery(terms);
     if (!ftsQuery) return [];
@@ -576,6 +750,49 @@ export class RetrievalIndex {
       const vector = decodeVector(row.embedding);
       if (vector.length !== query.length) continue;
       hits.push({ id: row.id, score: cosineSimilarity(query, vector) });
+    }
+    hits.sort((left, right) => right.score - left.score || left.id - right.id);
+    return hits.slice(0, limit);
+  }
+
+  searchReflectionLexical(terms: string[], limit = 50): LexicalHit[] {
+    const ftsQuery = buildFtsQuery(terms);
+    if (!ftsQuery) return [];
+    try {
+      return this.db
+        .query(
+          `SELECT r.chunk_id AS id, bm25(reflections_fts, 2.0, 1.0) AS score
+           FROM reflections_fts
+           JOIN reflections r ON r.id = reflections_fts.rowid
+           WHERE reflections_fts MATCH ?
+           ORDER BY score
+           LIMIT ?`,
+        )
+        .all(ftsQuery, limit) as LexicalHit[];
+    } catch {
+      return [];
+    }
+  }
+
+  searchReflectionVector(query: number[], limit = 50): VectorHit[] {
+    if (!query.length) return [];
+    const queryNorm = vectorNorm(query);
+    if (queryNorm === 0) return [];
+    const rows = this.db
+      .query(
+        `SELECT chunk_id, embedding
+         FROM reflections
+         WHERE embedding IS NOT NULL`,
+      )
+      .all() as ReflectionVectorRow[];
+    const hits: VectorHit[] = [];
+    for (const row of rows) {
+      const vector = decodeVector(row.embedding);
+      if (vector.length !== query.length) continue;
+      hits.push({
+        id: row.chunk_id,
+        score: cosineSimilarity(query, vector),
+      });
     }
     hits.sort((left, right) => right.score - left.score || left.id - right.id);
     return hits.slice(0, limit);

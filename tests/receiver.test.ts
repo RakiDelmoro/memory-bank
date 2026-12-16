@@ -220,6 +220,49 @@ describe("ingest", () => {
     expect(decoded.samples.length).toBe(800);
   });
 
+  test("captures a resumed session whose first sample is not zero", async () => {
+    const out = tempRoot();
+    const server = new IngestServer(out);
+    const link = new TestLink();
+    const sid = 0x51a3;
+    const base = 5_832_000;
+    const samples = 1600;
+    const audio = pcm(samples);
+
+    await server.handleRecord(link, TYPE_START, 0, startPayload(sid, base));
+    await server.flushAcks();
+    expect(ackOf(link.writes.at(-1)!)).toEqual({
+      id: sid,
+      samples: base,
+      flags: 0,
+    });
+
+    await server.handleRecord(link, TYPE_AUDIO, 0, audio);
+    await server.flushAcks();
+    expect(ackOf(link.writes.at(-1)!)).toEqual({
+      id: sid,
+      samples: base + samples,
+      flags: 0,
+    });
+
+    const files = wavFiles(out);
+    expect(files).toHaveLength(1);
+    const end = new Uint8Array(16);
+    const view = new DataView(end.buffer);
+    view.setUint32(0, sid, true);
+    view.setUint32(4, base + samples, true);
+    await server.handleRecord(link, TYPE_END, 0, end);
+    await server.flushAcks();
+    expect(ackOf(link.writes.at(-1)!)).toEqual({
+      id: sid,
+      samples: base + samples,
+      flags: FINAL_ACK_FLAG,
+    });
+    const decoded = decodeWav(new Uint8Array(readFileSync(files[0]!)));
+    expect(decoded.samples.length).toBe(samples);
+    await server.stop();
+  });
+
   test("header has the CREC magic and version", () => {
     const record = encodeStart({
       sessionId: 1,

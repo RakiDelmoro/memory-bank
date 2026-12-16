@@ -229,6 +229,121 @@ describe("retrieval index", () => {
     }
   });
 
+  test("indexes reflections and removes them with their conversation", async () => {
+    const root = tempRoot();
+    const entry = lightingEntry({
+      sections: [
+        {
+          id: "S01",
+          startChar: 0,
+          endChar: 37,
+          summary: "The team chose a central bolt and washer.",
+          topics: ["fastening"],
+          entities: ["central bolt", "washer"],
+          decisions: [],
+          questions: [],
+          reflections: [
+            {
+              id: "R01-01",
+              kind: "direct",
+              question: "Which fastener was selected for the wall?",
+              answer: "A central bolt and washer.",
+              evidence: [
+                {
+                  quote: "The team chose a central bolt and washer.",
+                  startChar: 0,
+                  endChar: 45,
+                },
+              ],
+            },
+          ],
+          keys: ["central bolt"],
+          aliases: ["fastener"],
+          transcript: "The team chose a central bolt and washer.",
+        },
+      ],
+    });
+    writeEntry(root, entry);
+    const index = new RetrievalIndex(join(root, "retrieval.sqlite"));
+    try {
+      const stats = await index.sync(
+        knowledgeBase.walk(root),
+        new FakeEmbedder(),
+      );
+      expect(stats.reflections).toBe(1);
+      expect(index.reflectionCount()).toBe(1);
+      const lexical = index.searchReflectionLexical(["fastener"], 10);
+      expect(lexical.length).toBeGreaterThan(0);
+      const vector = index.searchReflectionVector([0, 1, 0, 0], 10);
+      expect(vector.length).toBeGreaterThan(0);
+
+      rmSync(knowledgeBase.find(root, entry.id)!);
+      const removed = await index.sync(
+        knowledgeBase.walk(root),
+        new FakeEmbedder(),
+      );
+      expect(removed.reflections).toBe(0);
+      expect(index.reflectionCount()).toBe(0);
+    } finally {
+      index.close();
+    }
+  });
+
+  test("uses a reflection match to retrieve its parent section", async () => {
+    const root = tempRoot();
+    const entry = lightingEntry({
+      sections: [
+        {
+          id: "S01",
+          startChar: 0,
+          endChar: 45,
+          summary: "The team chose a central bolt and washer.",
+          topics: ["fastening"],
+          entities: ["central bolt", "washer"],
+          decisions: [],
+          questions: [],
+          reflections: [
+            {
+              id: "R01-01",
+              kind: "entity",
+              question: "Which fastener was selected for the wall?",
+              answer: "A central bolt and washer.",
+              evidence: [
+                {
+                  quote: "We chose a central bolt and washer.",
+                  startChar: 0,
+                  endChar: 37,
+                },
+              ],
+            },
+          ],
+          keys: ["central bolt"],
+          aliases: [],
+          transcript: "We chose a central bolt and washer.",
+        },
+      ],
+    });
+    writeEntry(root, entry);
+    const llm = new FakeLlm();
+    llm.verdict = {
+      verdict: "direct",
+      reason: "The section states the chosen fastener.",
+      evidence: [1],
+    };
+    const retriever = makeRetriever(root, llm, { embedder: null });
+    try {
+      const result = await retriever.ask("Which fastener was selected for the wall?");
+      expect(
+        llm.verifyExcerpts.some((excerpt) =>
+          excerpt.text.includes("central bolt"),
+        ),
+      ).toBe(true);
+      expect(result.sessions).toContain(entry.id);
+    } finally {
+      retriever.close();
+    }
+  });
+
   test("corrects speech-to-text near-misses against indexed vocabulary", async () => {
     const root = tempRoot();
     writeEntry(

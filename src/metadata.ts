@@ -24,7 +24,13 @@ import {
 } from "./inference.ts";
 import * as knowledgeBase from "./knowledge-base.ts";
 import { logger } from "./log.ts";
-import type { NoteEvidence, NoteSection } from "./types.ts";
+import type {
+  NoteEvidence,
+  NoteQuote,
+  NoteReflection,
+  NoteSection,
+  ReflectionKind,
+} from "./types.ts";
 
 const log = logger("metadata");
 
@@ -33,7 +39,7 @@ const MAX_KEY_LENGTH = 48;
 const MAX_ENTITY_LENGTH = 80;
 const MAX_ITEMS = 16;
 const SECTION_CHARS = 2_600;
-const MAP_MAX_TOKENS = 1_600;
+const MAP_MAX_TOKENS = 2_400;
 const REDUCE_MAX_TOKENS = 1_200;
 
 export interface NoteMetadata {
@@ -93,7 +99,21 @@ const MAP_PROMPT =
   "auxiliary verbs, fillers, or generic words (we, it, so, is, to be, here we, " +
   "meeting, conversation, discussion, work) as keys, topics, or entities. " +
   "Never output instruction words. Return at most 16 high-value items; " +
-  "omit padding and duplicate tags.";
+  "omit padding and duplicate tags.\n" +
+  "Also return reflections: 2-4 self-contained question-answer pairs a user " +
+  "might later ask to find this chunk's knowledge. Each reflection has kind " +
+  "\"direct\" (one fact or decision), \"consolidated\" (combines two facts or " +
+  "quotes in the chunk), or \"entity\" (identifies a part, product, person, " +
+  "place, or number from its purpose or attributes). Write the question as a " +
+  "natural full question with its subject explicit; never use unresolved " +
+  "pronouns (he, she, they, it, this, that, these, those). Use clear ordinary " +
+  "wording for the question even when the speech-to-text wording is garbled, " +
+  "but do not add facts. The answer must be one concise sentence fully " +
+  "supported by the quotes, and must preserve whether it was a proposal, an " +
+  "open question, or a decision. Do not quote or paraphrase the full evidence " +
+  "again inside the answer, and do not put quotation marks in the answer. " +
+  "Put 1-2 verbatim quotes copied from the chunk in quotes. Skip small talk " +
+  "and filler.";
 
 const REDUCE_PROMPT =
   "Write the final metadata for one recorded conversation using ONLY the " +
@@ -144,8 +164,30 @@ const MAP_SCHEMA: JsonSchema = {
           required: ["kind", "value", "quote"],
         },
       },
+      reflections: {
+        type: "array",
+        maxItems: 4,
+        items: {
+          type: "object",
+          properties: {
+            kind: {
+              type: "string",
+              enum: ["direct", "consolidated", "entity"],
+            },
+            question: { type: "string", maxLength: 240 },
+            answer: { type: "string", maxLength: 400 },
+            quotes: {
+              type: "array",
+              minItems: 1,
+              maxItems: 2,
+              items: { type: "string" },
+            },
+          },
+          required: ["kind", "question", "answer", "quotes"],
+        },
+      },
     },
-    required: ["items", "aliases"],
+    required: ["items", "aliases", "reflections"],
   },
 };
 
@@ -177,6 +219,7 @@ interface RawMap {
   chunkSummary?: unknown;
   aliases?: unknown;
   items?: unknown;
+  reflections?: unknown;
 }
 
 interface ReduceReply {
@@ -452,10 +495,159 @@ function splitChunkText(text: string): [string, string] | null {
   return left && right ? [left, right] : null;
 }
 
+interface ReflectionDraft {
+  kind: ReflectionKind;
+  question: string;
+  answer: string;
+  quotes: string[];
+}
+
 interface MappedChunk {
   items: ValidatedItem[];
   summaries: string[];
   aliases: string[];
+  reflections: ReflectionDraft[];
+}
+
+const REFLECTION_KINDS: Record<ReflectionKind, true> = {
+  direct: true,
+  consolidated: true,
+  entity: true,
+};
+
+/**
+ * A reflection question must stand alone when retrieved without the section.
+ * Unresolved pronouns are the main failure mode; reject them here rather than
+ * trusting the generator's prompt compliance.
+ */
+const UNRESOLVED_PRONOUN =
+  /\b(?:he|she|him|her|his|hers|they|them|their|theirs|it|its|this|that|these|those)\b/i;
+
+function cleanReflectionQuestion(value: unknown): string {
+  if (typeof value !== "string") return "";
+  let text = value.replace(/\s+/g, " ").trim().slice(0, 240);
+  if (!text) return "";
+  text = `${text.replace(/[.!?]+$/, "")}?`;
+  if (text.length < 8 || terms(text).length < 3) return "";
+  if (UNRESOLVED_PRONOUN.test(text)) return "";
+  if (/^(?:and|but|so|also)\b/i.test(text)) return "";
+  return text;
+}
+
+function firstReflectionSentence(value: string): string {
+  const match = value.match(/^(.{8,220}?[.!?])(?:\s|$)/);
+  const sentence = match?.[1] ?? value;
+  return sentence.replace(/\s+/g, " ").trim().slice(0, 240);
+}
+
+function cleanReflectionAnswer(value: unknown): string {
+  if (typeof value !== "string") return "";
+  let text = value.replace(/\s+/g, " ").trim();
+  if (!text) return "";
+  text = firstReflectionSentence(text);
+  text = text.replace(/["“”]/g, "").replace(/\s+/g, " ").trim();
+  if (text.length < 5 || text.length > 240) return "";
+  if (/^(?:unknown|not mentioned|not stated|none|no answer)\b/i.test(text)) {
+    return "";
+  }
+  return text;
+}
+
+function containsEvidenceQuote(answer: string, quotes: string[]): boolean {
+  const normalized = answer.toLowerCase().replace(/[^a-z0-9]+/g, " ").trim();
+  return quotes.some((quote) => {
+    const wanted = quote.toLowerCase().replace(/[^a-z0-9]+/g, " ").trim();
+    return wanted.length >= 20 && normalized.includes(wanted);
+  });
+}
+
+function validateReflections(
+  raw: unknown,
+  chunkText: string,
+): ReflectionDraft[] {
+  if (!Array.isArray(raw)) return [];
+  const out: ReflectionDraft[] = [];
+  const seen = new Set<string>();
+  for (const candidate of raw) {
+    if (typeof candidate !== "object" || candidate === null) continue;
+    const record = candidate as Record<string, unknown>;
+    const kind = record.kind;
+    if (
+      typeof kind !== "string" ||
+      !REFLECTION_KINDS[kind as ReflectionKind]
+    ) {
+      continue;
+    }
+    const question = cleanReflectionQuestion(record.question);
+    const answer = cleanReflectionAnswer(record.answer);
+    if (!question || !answer) continue;
+    if (ungroundedNumbers(question, chunkText).length) continue;
+
+    const rawQuotes = Array.isArray(record.quotes)
+      ? record.quotes
+      : typeof record.quote === "string"
+        ? [record.quote]
+        : [];
+    const quotes: string[] = [];
+    for (const rawQuote of rawQuotes) {
+      if (typeof rawQuote !== "string") continue;
+      const quote = rawQuote.replace(/\s+/g, " ").trim();
+      if (!quote || quotes.includes(quote)) continue;
+      if (!quoteExists(quote, chunkText)) continue;
+      quotes.push(quote);
+      if (quotes.length >= 2) break;
+    }
+    if (!quotes.length) continue;
+
+    const quoteText = quotes.join(" ");
+    if (
+      ungroundedNumbers(answer, quoteText).length ||
+      !statementSupported(answer, quoteText) ||
+      containsEvidenceQuote(answer, quotes)
+    ) {
+      continue;
+    }
+    const key = normalizeMatch(question);
+    if (!key || seen.has(key)) continue;
+    seen.add(key);
+    out.push({ kind: kind as ReflectionKind, question, answer, quotes });
+    if (out.length >= 4) break;
+  }
+  return out;
+}
+
+/** Revalidate stored reflections after prompt or validation changes. */
+export function sanitizeSectionReflections(
+  section: NoteSection,
+): NoteReflection[] {
+  const out: NoteReflection[] = [];
+  const seen = new Set<string>();
+  for (const reflection of section.reflections ?? []) {
+    const question = cleanReflectionQuestion(reflection.question);
+    const answer = cleanReflectionAnswer(reflection.answer);
+    if (!question || !answer) continue;
+    const evidence = (reflection.evidence ?? []).filter(
+      (item) =>
+        typeof item.quote === "string" &&
+        item.quote.trim().length > 0 &&
+        quoteExists(item.quote, section.transcript),
+    );
+    if (!evidence.length) continue;
+    const quotes = evidence.map((item) => item.quote);
+    const quoteText = quotes.join(" ");
+    if (
+      ungroundedNumbers(answer, quoteText).length ||
+      !statementSupported(answer, quoteText) ||
+      containsEvidenceQuote(answer, quotes)
+    ) {
+      continue;
+    }
+    const key = normalizeMatch(question);
+    if (!key || seen.has(key)) continue;
+    seen.add(key);
+    out.push({ ...reflection, question, answer, evidence });
+  }
+  return out;
 }
 
 function cleanAliases(value: unknown): string[] {
@@ -505,6 +697,7 @@ async function mapChunk(
       items,
       summaries: summary ? [summary] : [],
       aliases: cleanAliases(reply.aliases),
+      reflections: validateReflections(reply.reflections, chunkText),
     };
   } catch (error) {
     if (isPreemption(error)) throw error;
@@ -519,6 +712,7 @@ async function mapChunk(
       items: [...left.items, ...right.items],
       summaries: [...left.summaries, ...right.summaries],
       aliases: dedupeValues([...left.aliases, ...right.aliases]).slice(0, 8),
+      reflections: [...left.reflections, ...right.reflections].slice(0, 4),
     };
   }
 }
@@ -926,8 +1120,40 @@ function buildSections(
       cleanSentence(fallbackParts.join(" ")) ||
       cleanSentence(firstSentence.slice(0, 220));
 
+    const sectionNumber = String(index + 1).padStart(2, "0");
+    const sectionReflections: NoteReflection[] = [];
+    for (const draft of result.reflections.slice(0, 4)) {
+      const evidence: NoteQuote[] = [];
+      for (const quote of draft.quotes) {
+        const range = locateQuoteRange(chunk.text, quote, chunk.start);
+        if (range.startChar === null || range.endChar === null) continue;
+        if (
+          evidence.some(
+            (item) =>
+              item.startChar === range.startChar &&
+              item.endChar === range.endChar,
+          )
+        ) {
+          continue;
+        }
+        evidence.push({
+          quote,
+          startChar: range.startChar,
+          endChar: range.endChar,
+        });
+      }
+      if (!evidence.length) continue;
+      sectionReflections.push({
+        id: `R${sectionNumber}-${String(sectionReflections.length + 1).padStart(2, "0")}`,
+        kind: draft.kind,
+        question: draft.question,
+        answer: draft.answer,
+        evidence,
+      });
+    }
+
     sections.push({
-      id: `S${String(index + 1).padStart(2, "0")}`,
+      id: `S${sectionNumber}`,
       startChar: chunk.start,
       endChar: chunk.end,
       summary,
@@ -935,6 +1161,7 @@ function buildSections(
       entities,
       decisions: sectionDecisions,
       questions: sectionQuestions,
+      reflections: sectionReflections,
       keys,
       aliases: dedupeValues(result.aliases).slice(0, 8),
       transcript: chunk.text,

@@ -29,7 +29,7 @@ flowchart LR
   W -->|local GPU| A["Qwen3-ASR 1.7B<br/>speech → transcript"]
   W -->|local GPU| L["Qwen3-4B-Instruct<br/>Conversation Book sections"]
   W --> T["data/transcripts/YYYY-MM-DD/"]
-  W --> K["knowledge-base/YYYY-MM-DD/<id>.md"]
+  W --> K["memories/YYYY-MM-DD/<id>.md"]
   K --> U["web UI + /api/ask<br/>hybrid retrieval"]
 ```
 
@@ -38,8 +38,9 @@ flowchart LR
 2. **Transcribe** — Qwen3-ASR runs locally on the GPU. Audio is chunked at silence,
    decoded in bounded jobs, and retained only when the detected language is English.
 3. **Index** — Qwen3-4B writes a Conversation Book Markdown note: a summary,
-   conversation map, key index, decision/question registers, and self-contained
-   sections with their keys, evidence quotes, and transcript spans.
+   conversation map, key index, decision/question registers, verified reflection
+   questions/answers, and self-contained sections with their keys, evidence quotes,
+   and transcript spans.
 4. **Browse / ask** — the web UI searches section cards and transcript spans with SQLite
    FTS5 plus local embeddings, then verifies the passages before answering.
    Summaries are signposts; transcripts are ground truth.
@@ -50,7 +51,9 @@ flowchart LR
 - Plain Markdown archive: inspectable and editable with ordinary tools.
 - Disposable hybrid retrieval cache: FTS5 + local embeddings, rebuildable from Markdown.
 - English-only speech gate; non-English chunks are logged and omitted.
-- Two independently cached stages: transcript → knowledge-base entry.
+- Two independently cached stages: transcript → memory entry.
+- Verified reflection questions in Markdown and SQLite improve query recall while
+  answers remain grounded in transcript quotes.
 - Brain graph UI with clusters, search-key overlap, and hover inspection.
 - `/api/ask` distinguishes direct answers, related context, and not found with citations.
 
@@ -107,7 +110,7 @@ A normal start includes:
 
 ```text
 [worker] model server on http://127.0.0.1:8080
-[worker] watching .../data/recordings, writing .../knowledge-base
+[worker] watching .../data/recordings, writing .../memories
 [receiver] serial: /dev/ttyACM0 open
 [web] listening on http://127.0.0.1:3000
 [dev] ready — Ctrl-C stops everything
@@ -118,13 +121,12 @@ A normal start includes:
 | Command | Purpose |
 |---|---|
 | `bun run dev` | Start worker, receiver, and web UI |
-| `bun run dev:no-capture` | Start worker and web UI without the receiver |
 | `bun run process <wav>` | Transcribe and index one recording |
 | `bun run process <wav> --asr-only` | Transcribe only |
-| `bun run reindex` | Rebuild metadata for existing notes from stored transcripts |
+| `bun run reindex` | Rebuild metadata and reflections for existing notes from stored transcripts |
 | `bun run check` | Typecheck and run the test suite |
 | `bun run ask <query>` | Query the archive with hybrid retrieval |
-| `bun run show` | List or print knowledge-base conversations |
+| `bun run show` | List or print memory conversations |
 
 Set `REPARTEE_SERIAL=/dev/ttyUSB0` if the board uses a USB-serial bridge instead of
 native CDC (`/dev/ttyACM0`).
@@ -137,19 +139,21 @@ data/
   recordings/YYYY-MM-DD/<id>.wav.done capture complete
   transcripts/YYYY-MM-DD/<id>.json    text + metadata
   index/retrieval.sqlite              derived FTS5 + embedding cache (rebuildable)
-knowledge-base/
-  YYYY-MM-DD/<id>.md                  Conversation Book: map, key index, sections, transcript
+memories/
+  YYYY-MM-DD/<id>.md                  Conversation Book: map, key index, sections, reflections, transcript
 ```
 
-`data/` and `knowledge-base/` are intentionally git-ignored. Back up the WAVs and
-the knowledge-base directory together.
+`data/` and `memories/` are intentionally git-ignored. Back up the WAVs and
+the memories directory together. Set `REPARTEE_MEMORIES` to override the archive
+path.
 
-Each schema-v3 Markdown note is a Conversation Book: frontmatter holds identity
-and display themes, while the body contains a Conversation Map, a Key Index,
-decision/question registers, and `S01`, `S02`, … sections. Every section has its
-own keys/topics/evidence and the exact transcript span, so retrieval reads the
-real words beside the navigation keys. Legacy v1 notes still load with the old
-frontmatter card; `bun run reindex` upgrades them.
+Each schema-v4 Markdown note is a Conversation Book: frontmatter holds identity,
+display themes, and reflection count, while the body contains a Conversation Map,
+a Key Index, decision/question registers, and `S01`, `S02`, … sections. Every
+section has its own keys/topics/evidence, verified reflection questions with
+grounded quotes, and the exact transcript span, so retrieval reads the real words
+beside the navigation keys. Legacy v1-v3 notes still load; `bun run reindex`
+upgrades them.
 
 ## Models
 
@@ -188,7 +192,7 @@ serialization, hybrid retrieval, titles, and the neural graph.
 
 Development only. There is no production deployment path yet; everything runs from
 the VS Code devcontainer. The archive currently holds the recordings and
-knowledge-base entries under `data/` and `knowledge-base/`.
+memory entries under `data/` and `memories/`.
 
 ## Troubleshooting
 

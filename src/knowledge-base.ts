@@ -22,11 +22,14 @@ import type {
   EntryRow,
   EntrySectionRow,
   NoteEvidence,
+  NoteQuote,
+  NoteReflection,
   NoteSection,
+  ReflectionKind,
 } from "./types.ts";
 
 const log = logger("knowledge-base");
-const SCHEMA_VERSION = 3;
+const SCHEMA_VERSION = 4;
 const DATE_RE = /^\d{4}-\d{2}-\d{2}$/;
 
 export function dateFor(entry: Entry): string {
@@ -86,6 +89,7 @@ function sectionTranscripts(
       id: section.id || `S${String(index + 1).padStart(2, "0")}`,
       decisions: section.decisions ?? [],
       questions: section.questions ?? [],
+      reflections: section.reflections ?? [],
       aliases: section.aliases ?? [],
     }));
   }
@@ -120,6 +124,7 @@ function sectionTranscripts(
     entities: entry.entities,
     decisions: index === 0 ? decisions : [],
     questions: index === 0 ? questions : [],
+    reflections: [],
     keys: entry.keys,
     aliases: [],
     transcript: slice.text,
@@ -155,9 +160,54 @@ function fenceFor(transcript: string): string {
   return "`".repeat(Math.max(3, longest + 1));
 }
 
+function formatQuotedRange(quote: string, startChar: number | null, endChar: number | null): string {
+  const range =
+    startChar !== null && endChar !== null
+      ? ` (chars ${startChar}–${endChar})`
+      : "";
+  return `${JSON.stringify(quote)}${range}`;
+}
+
+function renderReflections(section: NoteSection): string {
+  const reflections = section.reflections ?? [];
+  if (!reflections.length) return "(none)";
+  return reflections
+    .map((reflection) => {
+      const evidence = reflection.evidence.length
+        ? reflection.evidence.length === 1
+          ? formatQuotedRange(
+              reflection.evidence[0]!.quote,
+              reflection.evidence[0]!.startChar,
+              reflection.evidence[0]!.endChar,
+            )
+          : `\n${reflection.evidence
+              .map(
+                (item) =>
+                  `    - ${formatQuotedRange(item.quote, item.startChar, item.endChar)}`,
+              )
+              .join("\n")}`
+        : "(none)";
+      const evidenceLine =
+        reflection.evidence.length > 1
+          ? `  - **Evidence:**${evidence}`
+          : `  - **Evidence:** ${evidence}`;
+      return (
+        `- **${reflection.id} · ${reflection.kind}**\n` +
+        `  - **Question:** ${reflection.question}\n` +
+        `  - **Answer:** ${reflection.answer}\n` +
+        evidenceLine
+      );
+    })
+    .join("\n\n");
+}
+
 function render(entry: Entry): string {
   const sections = sectionTranscripts(entry);
   const themes = sectionThemes(entry);
+  const reflectionCount = sections.reduce(
+    (count, section) => count + (section.reflections?.length ?? 0),
+    0,
+  );
   const meta = {
     schema: SCHEMA_VERSION,
     id: entry.id,
@@ -174,6 +224,7 @@ function render(entry: Entry): string {
     gist: entry.gist,
     themes,
     section_count: sections.length,
+    reflection_count: reflectionCount,
   };
   const frontmatter = stringifyYaml(meta, { lineWidth: 0 });
 
@@ -258,6 +309,7 @@ function render(entry: Entry): string {
         `- **Entities:** ${renderList(section.entities)}\n\n` +
         `### Decisions\n\n${decisionLines}\n\n` +
         `### Questions\n\n${questionLines}\n\n` +
+        `### Reflections\n\n${renderReflections(section)}\n\n` +
         `### Transcript\n\n${fence}text\n${section.transcript}\n${fence}`
       );
     })
@@ -384,6 +436,97 @@ function parseEvidenceBlock(
   return out;
 }
 
+function parseQuoteLine(value: string): NoteQuote | null {
+  let text = value.trim();
+  const range = text.match(/^(.*?)\s+\(chars (\d+)[–-](\d+)\)$/);
+  let startChar: number | null = null;
+  let endChar: number | null = null;
+  if (range) {
+    startChar = Number(range[2]);
+    endChar = Number(range[3]);
+    text = range[1]!.trim();
+  }
+  let quote = text;
+  try {
+    const decoded = JSON.parse(text);
+    if (typeof decoded === "string") quote = decoded;
+  } catch {
+    quote = text.replace(/^"|"$/g, "");
+  }
+  return quote ? { quote, startChar, endChar } : null;
+}
+
+function parseReflectionBlock(block: string): NoteReflection[] {
+  const sectionMatch = block.match(
+    /### Reflections\s*\n([\s\S]*?)(?=\n### |$)/,
+  );
+  if (!sectionMatch) return [];
+  const lines = sectionMatch[1]!.split(/\r?\n/);
+  const out: NoteReflection[] = [];
+  let current: NoteReflection | null = null;
+  let readingEvidence = false;
+  const keep = (): void => {
+    if (
+      current &&
+      current.question.trim() &&
+      current.answer.trim() &&
+      current.evidence.length
+    ) {
+      out.push(current);
+    }
+    current = null;
+    readingEvidence = false;
+  };
+  for (const line of lines) {
+    const header = line.match(
+      /^- \*\*(R[^*]+?)\s+·\s+(direct|consolidated|entity)\*\*\s*$/,
+    );
+    if (header) {
+      keep();
+      current = {
+        id: header[1]!.trim(),
+        kind: header[2] as ReflectionKind,
+        question: "",
+        answer: "",
+        evidence: [],
+      };
+      continue;
+    }
+    if (!current) continue;
+    const question = line.match(/^\s*- \*\*Question:\*\*\s*(.*)$/);
+    if (question) {
+      current.question = question[1]!.trim();
+      readingEvidence = false;
+      continue;
+    }
+    const answer = line.match(/^\s*- \*\*Answer:\*\*\s*(.*)$/);
+    if (answer) {
+      current.answer = answer[1]!.trim();
+      readingEvidence = false;
+      continue;
+    }
+    const evidence = line.match(/^\s*- \*\*Evidence:\*\*\s*(.*)$/);
+    if (evidence) {
+      readingEvidence = true;
+      const inline = evidence[1]!.trim();
+      if (inline && inline !== "(none)") {
+        const item = parseQuoteLine(inline);
+        if (item) current.evidence.push(item);
+      }
+      continue;
+    }
+    if (readingEvidence) {
+      const item = line.match(/^\s{2,}- (.+)$/);
+      if (item) {
+        const quote = parseQuoteLine(item[1]!);
+        if (quote) current.evidence.push(quote);
+      }
+    }
+  }
+  keep();
+  return out;
+}
+
 function parseSectionTranscript(block: string): string {
   const marker = block.match(/\n### Transcript\s*\n/);
   if (!marker || marker.index === undefined) return "";
@@ -428,6 +571,7 @@ function parseConversationBook(body: string): {
       entities: splitList(readField(block, "Entities")),
       decisions: parseEvidenceBlock(block, "Decisions"),
       questions: parseEvidenceBlock(block, "Questions"),
+      reflections: parseReflectionBlock(block),
       keys: splitList(readField(block, "Keys")),
       aliases: splitList(readField(block, "Aliases")),
       transcript: parseSectionTranscript(block),

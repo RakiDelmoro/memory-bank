@@ -20,18 +20,16 @@ function workerService(): ServiceSpec {
 }
 
 function appServices(): ServiceSpec[] {
-  const specs: ServiceSpec[] = [];
-  if (process.env.REPARTEE_DEV_CAPTURE !== "0") {
-    specs.push({
+  return [
+    {
       name: "receiver",
       cmd: [process.execPath, "run", "src/cli.ts", "receiver"],
-    });
-  }
-  specs.push({
-    name: "web",
-    cmd: [process.execPath, "run", "src/cli.ts", "serve"],
-  });
-  return specs;
+    },
+    {
+      name: "web",
+      cmd: [process.execPath, "run", "src/cli.ts", "serve"],
+    },
+  ];
 }
 
 interface Child {
@@ -50,8 +48,7 @@ function startReceiverWhenReady(receiver: ServiceSpec): void {
     return;
   }
   console.log(
-    `[dev] waiting for ${config.serialDevice}; attach the board with usbipd ` +
-      "(or run `bun run dev:no-capture` to start without the receiver)",
+    `[dev] waiting for ${config.serialDevice}; attach the board with usbipd`,
   );
   const timer = setInterval(() => {
     if (!ensureSerialNode()) return;

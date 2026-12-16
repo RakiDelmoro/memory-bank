@@ -56,7 +56,7 @@ export const config = {
     env("REPARTEE_RECORDINGS", join(DATA_DIR, "recordings")),
   ),
   knowledgeBaseDir: resolve(
-    env("REPARTEE_KNOWLEDGE_BASE", join(HOME, "knowledge-base")),
+    env("REPARTEE_MEMORIES", join(HOME, "memories")),
   ),
   serialDevice: env("REPARTEE_SERIAL", "/dev/ttyACM0"),
 
