@@ -237,6 +237,7 @@ const queryState = {
   active: false,
   phase: "idle" as "idle" | "checking" | "verifying" | "answering" | "done",
   current: new Set<string>(),
+  considered: new Set<string>(),
   visited: new Set<string>(),
   trail: [] as string[],
   sources: new Set<string>(),
@@ -1070,6 +1071,216 @@ function drawBrain(dimmed: boolean): void {
   ctx.restore();
 }
 
+/* ---------- query signals ---------- */
+
+type QuerySignal = {
+  from: GraphNode;
+  to: GraphNode;
+  via: GraphNode | null;
+  phase: number;
+  color: string;
+};
+
+function sharedKeyNode(left: GraphNode, right: GraphNode): GraphNode | null {
+  const keys = adjacency.get(left.id);
+  if (!keys) return null;
+  let best: GraphNode | null = null;
+  for (const keyId of keys) {
+    if (!adjacency.get(keyId)?.has(right.id)) continue;
+    const key = nodeById.get(keyId);
+    if (!key) continue;
+    if (!best || key.refs.length > best.refs.length) best = key;
+  }
+  return best;
+}
+
+function relatedConversations(node: GraphNode): GraphNode[] {
+  const keys = adjacency.get(node.id);
+  if (!keys) return [];
+  const found = new Map<string, GraphNode>();
+  for (const keyId of keys) {
+    for (const peerId of adjacency.get(keyId) ?? []) {
+      if (peerId === node.id) continue;
+      const peer = nodeById.get(peerId);
+      if (peer?.kind === "conversation") found.set(peer.id, peer);
+    }
+  }
+  return [...found.values()].sort((left, right) => left.id.localeCompare(right.id));
+}
+
+function buildQuerySignals(): QuerySignal[] {
+  const pairs: Array<{ from: GraphNode; to: GraphNode; phase: number }> = [];
+  const seen = new Set<string>();
+  const add = (from: GraphNode | undefined, to: GraphNode | undefined): void => {
+    if (!from?.visible || !to?.visible || from.id === to.id) return;
+    if (pairs.length >= 14) return;
+    const key = from.id < to.id ? `${from.id}\0${to.id}` : `${to.id}\0${from.id}`;
+    if (seen.has(key)) return;
+    seen.add(key);
+    let hash = 2166136261;
+    for (let index = 0; index < key.length; index += 1) {
+      hash ^= key.charCodeAt(index);
+      hash = Math.imul(hash, 16777619);
+    }
+    pairs.push({ from, to, phase: ((hash >>> 0) % 997) / 997 });
+  };
+
+  const current = [...queryState.current]
+    .map((id) => nodeById.get(id))
+    .filter((node): node is GraphNode => Boolean(node?.visible));
+
+  if (queryState.phase === "answering") {
+    const ordered = current.sort(
+      (left, right) =>
+        (queryState.sourceIndex.get(left.id) ?? 0) -
+          (queryState.sourceIndex.get(right.id) ?? 0) ||
+        left.id.localeCompare(right.id),
+    );
+    for (let left = 0; left < ordered.length; left += 1) {
+      for (let right = left + 1; right < ordered.length; right += 1) {
+        add(ordered[left], ordered[right]);
+      }
+    }
+  } else {
+    const considered = [...queryState.considered]
+      .map((id) => nodeById.get(id))
+      .filter((node): node is GraphNode => Boolean(node?.visible))
+      .sort((left, right) => left.id.localeCompare(right.id));
+    for (const node of current) {
+      const peers = new Map<string, GraphNode>();
+      for (const peer of relatedConversations(node)) {
+        if (peer.visible) peers.set(peer.id, peer);
+      }
+      for (const peer of considered) {
+        if (peer.id !== node.id) peers.set(peer.id, peer);
+      }
+      const previous = queryState.trail.at(-1);
+      if (previous) {
+        const peer = nodeById.get(previous);
+        if (peer?.visible && peer.id !== node.id) peers.set(peer.id, peer);
+      }
+      for (const peer of [...peers.values()].slice(0, 5)) add(node, peer);
+    }
+    const trail = queryState.trail
+      .map((id) => nodeById.get(id))
+      .filter((node): node is GraphNode => Boolean(node?.visible));
+    for (let index = 1; index < trail.length; index += 1) {
+      add(trail[index - 1], trail[index]);
+    }
+  }
+
+  return pairs.map(({ from, to, phase }) => ({
+    from,
+    to,
+    via: sharedKeyNode(from, to),
+    phase,
+    color: starColor(to),
+  }));
+}
+
+type SignalCurve = { c1x: number; c1y: number; c2x: number; c2y: number };
+
+function signalCurve(signal: QuerySignal): SignalCurve {
+  if (signal.via) {
+    return {
+      c1x: signal.via.sx,
+      c1y: signal.via.sy,
+      c2x: signal.via.sx,
+      c2y: signal.via.sy,
+    };
+  }
+  const dx = signal.to.sx - signal.from.sx;
+  const dy = signal.to.sy - signal.from.sy;
+  const length = Math.hypot(dx, dy) || 1;
+  const bend = (signal.phase < 0.5 ? 1 : -1) * Math.min(24, length * 0.12);
+  const midX = (signal.from.sx + signal.to.sx) / 2 + (-dy / length) * bend;
+  const midY = (signal.from.sy + signal.to.sy) / 2 + (dx / length) * bend;
+  return { c1x: midX, c1y: midY, c2x: midX, c2y: midY };
+}
+
+function signalPoint(
+  signal: QuerySignal,
+  curve: SignalCurve,
+  t: number,
+): { x: number; y: number } {
+  const inverse = 1 - t;
+  const a = inverse * inverse * inverse;
+  const b = 3 * inverse * inverse * t;
+  const c = 3 * inverse * t * t;
+  const d = t * t * t;
+  return {
+    x:
+      a * signal.from.sx +
+      b * curve.c1x +
+      c * curve.c2x +
+      d * signal.to.sx,
+    y:
+      a * signal.from.sy +
+      b * curve.c1y +
+      c * curve.c2y +
+      d * signal.to.sy,
+  };
+}
+
+function drawQuerySignals(signals: readonly QuerySignal[], time: number): void {
+  if (!signals.length) return;
+  ctx.save();
+  ctx.lineCap = "round";
+  ctx.lineJoin = "round";
+  for (const signal of signals) {
+    const curve = signalCurve(signal);
+    ctx.globalAlpha = 1;
+    ctx.strokeStyle = "rgba(150, 225, 255, 0.16)";
+    ctx.lineWidth = 1;
+    ctx.beginPath();
+    ctx.moveTo(signal.from.sx, signal.from.sy);
+    ctx.bezierCurveTo(
+      curve.c1x,
+      curve.c1y,
+      curve.c2x,
+      curve.c2y,
+      signal.to.sx,
+      signal.to.sy,
+    );
+    ctx.stroke();
+    if (REDUCED_MOTION) continue;
+    for (let pulse = 0; pulse < 2; pulse += 1) {
+      const t = (((time * 0.62 + signal.phase + pulse * 0.5) % 1) + 1) % 1;
+      const alpha = Math.sin(Math.PI * t);
+      if (alpha <= 0.02) continue;
+      const tailT = Math.max(0, t - 0.14);
+      ctx.globalAlpha = 0.55 * alpha;
+      ctx.strokeStyle = signal.color;
+      ctx.lineWidth = 1.8;
+      ctx.beginPath();
+      for (let step = 0; step <= 4; step += 1) {
+        const point = signalPoint(signal, curve, tailT + ((t - tailT) * step) / 4);
+        if (step === 0) ctx.moveTo(point.x, point.y);
+        else ctx.lineTo(point.x, point.y);
+      }
+      ctx.stroke();
+
+      const head = signalPoint(signal, curve, t);
+      const glow = glowFor(signal.color);
+      const radius = 15;
+      ctx.globalAlpha = 0.62 * alpha;
+      ctx.drawImage(
+        glow,
+        head.x - radius,
+        head.y - radius,
+        radius * 2,
+        radius * 2,
+      );
+      ctx.globalAlpha = alpha;
+      ctx.fillStyle = "#f2fbff";
+      ctx.beginPath();
+      ctx.arc(head.x, head.y, 1.9, 0, Math.PI * 2);
+      ctx.fill();
+    }
+  }
+  ctx.restore();
+}
+
 /* ---------- draw ---------- */
 
 function draw(): void {
@@ -1089,12 +1300,20 @@ function draw(): void {
         ? { core: expansionCore(anchor) }
         : null;
   drawBrain(Boolean(light));
+  const querySignals = queryLive ? buildQuerySignals() : [];
+  const relatedIds = new Set<string>();
+  for (const signal of querySignals) {
+    relatedIds.add(signal.from.id);
+    relatedIds.add(signal.to.id);
+  }
   // Query progress and answer sources light only the relevant notes; during a
   // hover expansion unrelated notes dim to grey.
   const tierOf = (node: GraphNode): number => {
     if (!light) return 1;
     if (light.core.has(node.id)) return 1;
     if (queryLive && queryState.visited.has(node.id)) return 0.55;
+    if (queryLive && queryState.considered.has(node.id)) return 0.5;
+    if (queryLive && relatedIds.has(node.id)) return 0.35;
     return 0;
   };
 
@@ -1155,6 +1374,8 @@ function draw(): void {
       ctx.globalAlpha = 1;
     }
   }
+
+  drawQuerySignals(querySignals, time);
 
   ctx.globalAlpha = 1;
   for (const node of nodes) {
@@ -1272,6 +1493,18 @@ function draw(): void {
       ? 1
       : 0.72 + 0.28 * Math.sin(time * 5.2 + node.phase);
     if (queryCurrent || querySource) {
+      if (queryCurrent) {
+        for (const offset of [0, 0.5]) {
+          const wave = REDUCED_MOTION ? 0.35 : (time * 0.9 + node.phase + offset) % 1;
+          ctx.strokeStyle = starColor(node);
+          ctx.globalAlpha = (1 - wave) * 0.55;
+          ctx.lineWidth = 1.1;
+          ctx.beginPath();
+          ctx.arc(node.sx, node.sy, node.sr + 6 + wave * 21, 0, Math.PI * 2);
+          ctx.stroke();
+        }
+        ctx.globalAlpha = 1;
+      }
       const glow = glowFor(starColor(node));
       const glowRadius = Math.max(28, node.sr * 6) * (0.9 + 0.2 * pulse);
       ctx.globalAlpha = querySource ? 0.5 : 0.34 + 0.2 * pulse;
@@ -1348,6 +1581,14 @@ function draw(): void {
       ctx.beginPath();
       ctx.arc(node.sx, node.sy, node.sr + 4 + pulse, 0, Math.PI * 2);
       ctx.stroke();
+    } else if (queryLive && relatedIds.has(node.id)) {
+      ctx.strokeStyle = "rgba(95, 230, 255, 0.65)";
+      ctx.globalAlpha = 0.28 + 0.2 * pulse;
+      ctx.lineWidth = 0.8;
+      ctx.beginPath();
+      ctx.arc(node.sx, node.sy, node.sr + 3.5 + pulse * 1.6, 0, Math.PI * 2);
+      ctx.stroke();
+      ctx.globalAlpha = 1;
     }
 
     if (node === state.hovered) {
@@ -2349,6 +2590,7 @@ function closePanel(): void {
 function clearQueryHighlight(): void {
   stopQueryAnimation();
   queryState.current.clear();
+  queryState.considered.clear();
   queryState.visited.clear();
   queryState.trail.length = 0;
   queryState.sources.clear();
@@ -2431,6 +2673,7 @@ function beginQueryState(): void {
   queryState.active = true;
   queryState.phase = "checking";
   queryState.current.clear();
+  queryState.considered.clear();
   queryState.visited.clear();
   queryState.trail.length = 0;
   queryState.sources.clear();
@@ -2452,6 +2695,7 @@ function applyQueryProgress(event: QueryProgressEvent): void {
         .map(toId)
         .filter((id) => nodeById.get(id)?.kind === "conversation"),
     );
+    queryState.considered = new Set(queryState.current);
     const names = [...queryState.current].map(
       (id) => nodeById.get(id)?.label ?? id,
     );
@@ -2467,6 +2711,7 @@ function applyQueryProgress(event: QueryProgressEvent): void {
     queryState.phase = "verifying";
     const id = toId(event.id);
     queryState.current = new Set([id]);
+    queryState.considered.add(id);
     queryState.visited.add(id);
     if (queryState.trail.at(-1) !== id) queryState.trail.push(id);
     showQueryHud(`Verifying “${titleOf(event.id)}”…`);
@@ -2478,7 +2723,10 @@ function applyQueryProgress(event: QueryProgressEvent): void {
     queryState.current = new Set(
       event.ids.map(toId).filter((id) => nodeById.has(id)),
     );
-    for (const id of queryState.current) queryState.visited.add(id);
+    for (const id of queryState.current) {
+      queryState.considered.add(id);
+      queryState.visited.add(id);
+    }
     const count = queryState.current.size;
     showQueryHud(
       count
@@ -2495,6 +2743,7 @@ function applyQueryResult(result: AskResult): void {
   queryState.active = false;
   queryState.phase = "done";
   queryState.current.clear();
+  queryState.considered.clear();
   queryState.visited.clear();
   queryState.trail.length = 0;
   queryState.sources.clear();
@@ -2705,6 +2954,7 @@ async function sendAsk(query: string): Promise<void> {
     queryState.active = false;
     queryState.phase = "idle";
     queryState.current.clear();
+    queryState.considered.clear();
     queryState.visited.clear();
     queryState.trail.length = 0;
     queryState.sources.clear();
