@@ -19,6 +19,9 @@ import {
   MIN_NODE_RADIUS,
 } from "../../src/brain-layout.ts";
 import {
+  HEMISPHERE_OUTLINES,
+  nearestBrainPoint,
+  pointInBrain,
   VIEW_BRAIN_OUTLINE,
 } from "../../src/brain.ts";
 
@@ -404,16 +407,31 @@ function clusterColor(label: string | null): string {
 
 /* ---------- build ---------- */
 
-/** The visible CC0 brain occupies this top-view oval. */
-const ART_BRAIN = { cx: 0.5, cy: 0.48, rx: 0.37, ry: 0.4 };
+const BRAIN_BOUNDS = (() => {
+  let minX = Infinity;
+  let maxX = -Infinity;
+  let minY = Infinity;
+  let maxY = -Infinity;
+  for (const polygon of HEMISPHERE_OUTLINES) {
+    for (const point of polygon) {
+      minX = Math.min(minX, point.x);
+      maxX = Math.max(maxX, point.x);
+      minY = Math.min(minY, point.y);
+      maxY = Math.max(maxY, point.y);
+    }
+  }
+  return { minX, maxX, minY, maxY };
+})();
 
-function pointInArtBrain(x: number, y: number, margin = 0): boolean {
-  const rx = Math.max(0.01, ART_BRAIN.rx - margin);
-  const ry = Math.max(0.01, ART_BRAIN.ry - margin);
-  const dx = (x - ART_BRAIN.cx) / rx;
-  const dy = (y - ART_BRAIN.cy) / ry;
-  return dx * dx + dy * dy <= 1;
-}
+const BRAIN_AREA = HEMISPHERE_OUTLINES.reduce((total, polygon) => {
+  let doubled = 0;
+  for (let index = 0; index < polygon.length; index += 1) {
+    const left = polygon[index]!;
+    const right = polygon[(index + 1) % polygon.length]!;
+    doubled += left.x * right.y - right.x * left.y;
+  }
+  return total + Math.abs(doubled) / 2;
+}, 0);
 
 /**
  * Display-side density pass.
@@ -432,16 +450,7 @@ function spreadVisibleNodeDensity(): void {
   if (visible.length < 2) return;
   if (visible.length > 500) return; // budgeted banks are rendered without an O(n^2) visible pass
 
-  const area = (() => {
-    let sum = 0;
-    for (let index = 0; index < VIEW_BRAIN_OUTLINE.length; index += 1) {
-      const left = VIEW_BRAIN_OUTLINE[index]!;
-      const right = VIEW_BRAIN_OUTLINE[(index + 1) % VIEW_BRAIN_OUTLINE.length]!;
-      sum += left.x * right.y - right.x * left.y;
-    }
-    return Math.abs(sum) / 2;
-  })();
-  const target = Math.sqrt(area / visible.length) * WORLD;
+  const target = Math.sqrt(BRAIN_AREA / visible.length) * WORLD * 0.85;
   const groups = new Map<string, GraphNode[]>();
   for (const node of visible) {
     const id = node.kind === "conversation" ? node.id : `c:${node.refs[0]}`;
@@ -451,14 +460,30 @@ function spreadVisibleNodeDensity(): void {
   }
   const groupOf = new Map<string, string>();
   for (const [id, group] of groups) for (const node of group) groupOf.set(node.id, id);
-  const centerX = 0.5 * WORLD;
-  const centerY = 0.48 * WORLD;
+  const homes = new Map(visible.map((node) => [node.id, { x: node.wx, y: node.wy }]));
 
   const shift = (group: GraphNode[], dx: number, dy: number): void => {
     for (const node of group) {
       node.wx += dx;
       node.wy += dy;
     }
+  };
+
+  // Server homes are inside the hemisphere outlines. If spreading pushes a
+  // group out, pull it back toward those homes instead of the brain's centre,
+  // which sits in the fissure.
+  const pullGroupHome = (group: GraphNode[]): void => {
+    let dx = 0;
+    let dy = 0;
+    let count = 0;
+    for (const node of group) {
+      if (pointInBrain(node.wx / WORLD, node.wy / WORLD)) continue;
+      const home = homes.get(node.id)!;
+      dx += home.x - node.wx;
+      dy += home.y - node.wy;
+      count += 1;
+    }
+    if (count) shift(group, (dx / count) * 0.2, (dy / count) * 0.2);
   };
 
   for (let iteration = 0; iteration < 420; iteration += 1) {
@@ -486,32 +511,7 @@ function spreadVisibleNodeDensity(): void {
         }
       }
     }
-
-    for (const group of groups.values()) {
-      const outside = group.some(
-        (node) => !pointInArtBrain(node.wx / WORLD, node.wy / WORLD, 0.025),
-      );
-      if (outside) {
-        shift(group, (centerX - group[0]!.wx) * 0.012, (centerY - group[0]!.wy) * 0.012);
-      }
-    }
-  }
-
-  for (const node of visible) {
-    const x = node.wx;
-    const y = node.wy;
-    if (!pointInArtBrain(x / WORLD, y / WORLD, 0.005)) {
-      let scale = 1;
-      let insideX = x;
-      let insideY = y;
-      while (scale > 0.02 && !pointInArtBrain(insideX / WORLD, insideY / WORLD, 0.005)) {
-        scale *= 0.9;
-        insideX = centerX + (x - centerX) * scale;
-        insideY = centerY + (y - centerY) * scale;
-      }
-      node.wx = insideX;
-      node.wy = insideY;
-    }
+    for (const group of groups.values()) pullGroupHome(group);
   }
 
   for (let pass = 0; pass < 80; pass += 1) {
@@ -536,23 +536,21 @@ function spreadVisibleNodeDensity(): void {
       }
     }
     for (const node of visible) {
-      if (pointInArtBrain(node.wx / WORLD, node.wy / WORLD, 0.005)) continue;
-      let scale = 1;
-      let x = node.wx;
-      let y = node.wy;
-      while (scale > 0.02 && !pointInArtBrain(x / WORLD, y / WORLD, 0.005)) {
-        scale *= 0.9;
-        x = centerX + (node.wx - centerX) * scale;
-        y = centerY + (node.wy - centerY) * scale;
-      }
-      node.wx = x;
-      node.wy = y;
+      if (pointInBrain(node.wx / WORLD, node.wy / WORLD)) continue;
+      const home = homes.get(node.id)!;
+      node.wx += (home.x - node.wx) * 0.25;
+      node.wy += (home.y - node.wy) * 0.25;
       moved = true;
     }
     if (!moved) break;
   }
 
   for (const node of visible) {
+    if (!pointInBrain(node.wx / WORLD, node.wy / WORLD)) {
+      const snapped = nearestBrainPoint(node.wx / WORLD, node.wy / WORLD);
+      node.wx = snapped.x * WORLD;
+      node.wy = snapped.y * WORLD;
+    }
     node.x = node.wx / WORLD;
     node.y = node.wy / WORLD;
   }
@@ -1511,10 +1509,9 @@ function overlapBox(left: LabelBox, right: LabelBox): boolean {
   );
 }
 
-/** A label has to sit wholly inside the lateral silhouette with a 16px margin. */
+/** A label has to sit wholly inside a hemisphere's safe interior. */
 function labelInsideBrain(box: LabelBox): boolean {
   if (view.scale <= 0) return false;
-  const margin = 16 / (WORLD * view.scale);
   const points = [
     { x: box.x, y: box.y },
     { x: box.x + box.w, y: box.y },
@@ -1528,7 +1525,7 @@ function labelInsideBrain(box: LabelBox): boolean {
   for (const point of points) {
     const wx = (point.x - view.ox) / (WORLD * view.scale);
     const wy = (point.y - view.oy) / (WORLD * view.scale);
-    if (!pointInArtBrain(wx, wy, margin)) return false;
+    if (!pointInBrain(wx, wy)) return false;
   }
   return true;
 }
@@ -1724,10 +1721,10 @@ function drawLabels(
       const lines = wrapLabel(source, maxWidth, node.kind);
       const boxW = Math.max(...lines.map((line) => ctx.measureText(line).width)) + 6;
       const boxH = lines.length * fontSize + (lines.length - 1) * 2 + 6;
-      const minX = (ART_BRAIN.cx - ART_BRAIN.rx) * WORLD * view.scale + view.ox;
-      const maxX = (ART_BRAIN.cx + ART_BRAIN.rx) * WORLD * view.scale + view.ox;
-      const minY = (ART_BRAIN.cy - ART_BRAIN.ry) * WORLD * view.scale + view.oy;
-      const maxY = (ART_BRAIN.cy + ART_BRAIN.ry) * WORLD * view.scale + view.oy;
+      const minX = BRAIN_BOUNDS.minX * WORLD * view.scale + view.ox;
+      const maxX = BRAIN_BOUNDS.maxX * WORLD * view.scale + view.ox;
+      const minY = BRAIN_BOUNDS.minY * WORLD * view.scale + view.oy;
+      const maxY = BRAIN_BOUNDS.maxY * WORLD * view.scale + view.oy;
       let best: { box: LabelBox; distance: number } | null = null;
       for (let y = minY + 8; y <= maxY - boxH - 8; y += 8) {
         for (let x = minX + 8; x <= maxX - boxW - 8; x += 12) {

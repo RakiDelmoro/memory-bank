@@ -26,10 +26,10 @@ export const LAYOUT_TIME_BUDGET_MS = 1200;
 export const FRAME_BUDGET_MS = 16;
 
 /** Base collision radii in normalised brain coordinates. */
-const CONVERSATION_RADIUS = 0.0155;
-const KEY_RADIUS = 0.0068;
+const CONVERSATION_RADIUS = 0.014;
+const KEY_RADIUS = 0.006;
 /** Increased padding between node edges. */
-const NODE_GAP = 0.006;
+const NODE_GAP = 0.004;
 /** Weak attraction; links must not collapse the graph into a pile. */
 const LINK_PULL = 0.0014;
 const HOME_PULL = 0.0012;
@@ -156,22 +156,26 @@ function seedPoint(
   const midAngle = (group.angleStart + group.angleEnd) / 2;
   const desiredX = 0.5 + Math.cos(midAngle) * 0.22;
   const desiredY = 0.5 + Math.sin(midAngle) * 0.22;
-  let spaced: { x: number; y: number } | null = null;
-  let spacedDistance = Infinity;
-  for (const point of FALLBACK_GRID) {
-    const distance = Math.hypot(point.x - desiredX, point.y - desiredY);
-    if (distance >= spacedDistance) continue;
+  const candidates = FALLBACK_GRID.map((point) => ({
+    point,
+    distance: Math.hypot(point.x - desiredX, point.y - desiredY),
+  })).sort(
+    (left, right) =>
+      left.distance - right.distance ||
+      left.point.x - right.point.x ||
+      left.point.y - right.point.y,
+  );
+  for (const candidate of candidates) {
     if (
-      !existing.every(
-        (other) => Math.hypot(other.x - point.x, other.y - point.y) >= SEED_SEPARATION,
+      existing.every(
+        (other) =>
+          Math.hypot(other.x - candidate.point.x, other.y - candidate.point.y) >=
+          SEED_SEPARATION,
       )
     ) {
-      continue;
+      return candidate.point;
     }
-    spaced = point;
-    spacedDistance = distance;
   }
-  if (spaced) return spaced;
   if (fallback) return fallback;
   return nearestBrainPoint(desiredX, desiredY);
 }

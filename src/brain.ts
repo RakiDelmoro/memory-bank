@@ -4,11 +4,11 @@
  * The viewer draws `web/brain-cc0.png` into the rectangle derived from
  * VIEW_BRAIN_OUTLINE (expanded 3.5% on every side). Layout uses the same
  * mapping: the two hemisphere outlines below are traced from that artwork's
- * filled silhouette, then inset by 0.045 world units so nodes stay inside the
- * drawn brain, clear of the central fissure and well away from its edge.
+ * filled silhouette, then inset by 0.085 world units so neurons sit well
+ * inside the cortex, clear of the central fissure, outer rim, and stem.
  *
  * If the artwork or the draw rectangle in web/src/main.ts changes, retrace
- * these outlines from the new silhouette with the same 0.045 inset.
+ * these outlines from the new silhouette with the same 0.085 inset.
  */
 
 export interface BrainPoint {
@@ -17,68 +17,61 @@ export interface BrainPoint {
 }
 
 /** Left and right hemisphere interiors, in world-normalised coordinates. */
-const HEMISPHERE_OUTLINES: readonly (readonly BrainPoint[])[] = [
+export const HEMISPHERE_OUTLINES: readonly (readonly BrainPoint[])[] = [
   // Left hemisphere.
   [
-    { x: 0.419, y: 0.0759 },
-    { x: 0.4478, y: 0.0773 },
-    { x: 0.4424, y: 0.2721 },
-    { x: 0.4298, y: 0.3099 },
-    { x: 0.4496, y: 0.339 },
-    { x: 0.437, y: 0.4029 },
-    { x: 0.4641, y: 0.4669 },
-    { x: 0.4569, y: 0.5352 },
-    { x: 0.4749, y: 0.5889 },
-    { x: 0.4569, y: 0.6442 },
-    { x: 0.4587, y: 0.8026 },
-    { x: 0.4424, y: 0.8389 },
-    { x: 0.4262, y: 0.8462 },
-    { x: 0.3468, y: 0.8244 },
-    { x: 0.3125, y: 0.7866 },
-    { x: 0.2493, y: 0.743 },
-    { x: 0.2277, y: 0.7154 },
-    { x: 0.2186, y: 0.6776 },
-    { x: 0.1771, y: 0.6602 },
-    { x: 0.1482, y: 0.6311 },
-    { x: 0.1212, y: 0.5468 },
-    { x: 0.1482, y: 0.4974 },
-    { x: 0.132, y: 0.4218 },
-    { x: 0.1374, y: 0.3637 },
-    { x: 0.1681, y: 0.3215 },
-    { x: 0.1735, y: 0.259 },
-    { x: 0.2132, y: 0.1951 },
-    { x: 0.2529, y: 0.1413 },
-    { x: 0.3432, y: 0.0846 },
+    { x: 0.3919, y: 0.1195 },
+    { x: 0.4063, y: 0.1762 },
+    { x: 0.4009, y: 0.2706 },
+    { x: 0.3883, y: 0.3012 },
+    { x: 0.4081, y: 0.3564 },
+    { x: 0.3955, y: 0.3985 },
+    { x: 0.4226, y: 0.4625 },
+    { x: 0.4153, y: 0.5308 },
+    { x: 0.4352, y: 0.5904 },
+    { x: 0.4153, y: 0.6485 },
+    { x: 0.4153, y: 0.8041 },
+    { x: 0.3684, y: 0.791 },
+    { x: 0.3432, y: 0.7605 },
+    { x: 0.289, y: 0.7256 },
+    { x: 0.2656, y: 0.7009 },
+    { x: 0.2493, y: 0.6514 },
+    { x: 0.1916, y: 0.6209 },
+    { x: 0.1645, y: 0.5642 },
+    { x: 0.1898, y: 0.493 },
+    { x: 0.1753, y: 0.4436 },
+    { x: 0.1753, y: 0.3767 },
+    { x: 0.2006, y: 0.3433 },
+    { x: 0.215, y: 0.2721 },
+    { x: 0.2836, y: 0.1675 },
+    { x: 0.354, y: 0.1239 },
   ],
   // Right hemisphere.
   [
-    { x: 0.5706, y: 0.0773 },
-    { x: 0.6734, y: 0.0846 },
-    { x: 0.7799, y: 0.1558 },
-    { x: 0.8467, y: 0.259 },
-    { x: 0.8521, y: 0.3201 },
-    { x: 0.8828, y: 0.3593 },
-    { x: 0.8882, y: 0.4363 },
-    { x: 0.8756, y: 0.4988 },
-    { x: 0.9008, y: 0.5395 },
-    { x: 0.8828, y: 0.618 },
-    { x: 0.8467, y: 0.6602 },
-    { x: 0.8052, y: 0.6776 },
-    { x: 0.7961, y: 0.7168 },
-    { x: 0.7727, y: 0.7459 },
-    { x: 0.7131, y: 0.7866 },
-    { x: 0.6843, y: 0.8215 },
-    { x: 0.6085, y: 0.8462 },
-    { x: 0.5868, y: 0.8433 },
-    { x: 0.5688, y: 0.8055 },
-    { x: 0.5688, y: 0.6529 },
-    { x: 0.5489, y: 0.5962 },
-    { x: 0.5651, y: 0.5381 },
-    { x: 0.5579, y: 0.4683 },
-    { x: 0.585, y: 0.4029 },
-    { x: 0.5706, y: 0.3404 },
-    { x: 0.5904, y: 0.3113 },
-    { x: 0.5724, y: 0.2111 },
+    { x: 0.6193, y: 0.1195 },
+    { x: 0.6644, y: 0.1239 },
+    { x: 0.7402, y: 0.1718 },
+    { x: 0.8052, y: 0.2721 },
+    { x: 0.8196, y: 0.3419 },
+    { x: 0.8449, y: 0.3709 },
+    { x: 0.8467, y: 0.4407 },
+    { x: 0.834, y: 0.4945 },
+    { x: 0.8593, y: 0.5584 },
+    { x: 0.8413, y: 0.6093 },
+    { x: 0.8178, y: 0.6325 },
+    { x: 0.7745, y: 0.6514 },
+    { x: 0.742, y: 0.7198 },
+    { x: 0.6824, y: 0.7605 },
+    { x: 0.659, y: 0.791 },
+    { x: 0.6121, y: 0.8041 },
+    { x: 0.6103, y: 0.6573 },
+    { x: 0.5886, y: 0.5904 },
+    { x: 0.6067, y: 0.5337 },
+    { x: 0.5994, y: 0.464 },
+    { x: 0.6265, y: 0.3985 },
+    { x: 0.6121, y: 0.3608 },
+    { x: 0.6319, y: 0.307 },
+    { x: 0.6139, y: 0.2154 },
   ],
 ];
 
