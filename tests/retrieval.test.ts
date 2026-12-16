@@ -236,6 +236,7 @@ describe("retrieval index", () => {
     expect(buildFtsQuery(["lighting", "diffuse fixture"])).toContain(
       '"diffuse fixture"',
     );
+    expect(buildFtsQuery(["what we discuss on slab?"])).toBe('"slab"');
     expect(buildFtsQuery(["or", "(*)"])).not.toContain("OR OR");
     expect(cosineSimilarity([1, 0], [1, 0])).toBeCloseTo(1);
     expect(cosineSimilarity([1, 0], [0, 1])).toBeCloseTo(0);

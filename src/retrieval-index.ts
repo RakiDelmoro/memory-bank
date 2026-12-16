@@ -272,6 +272,9 @@ const FTS_STOPWORDS: Record<string, true> = {
   be: true, as: true, at: true, by: true, or: true, if: true, do: true,
   my: true, i: true, he: true, she: true, his: true, her: true, its: true,
   us: true, use: true, used: true,
+  discuss: true, discussed: true, discussing: true, talk: true, talked: true,
+  talking: true, mention: true, mentioned: true, mentioning: true,
+  conversation: true, conversations: true,
 };
 
 function normalizeFtsTokens(value: string): string[] {

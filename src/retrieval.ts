@@ -87,27 +87,34 @@ const REFINE_PROMPT =
   "You are helping search a personal archive of recorded conversations. The question " +
   "may use an unclear word, and the first-pass memories may not answer it. Use the " +
   "question and any wording clues in the memories to list 5-12 concise search terms " +
-  "for finding the actual answer elsewhere in the archive. Include synonyms, broader " +
-  "category words, and topic phrases. Do not answer the question. Return JSON with " +
+  "for finding the actual answer elsewhere in the archive. Keep the question's subject " +
+  "and topic fixed: do not replace it with a different topic mentioned in a memory. " +
+  "Ignore memories that merely discuss the assistant, the knowledge base, searching, " +
+  "queries, or testing the system. Include synonyms, broader category words, and topic " +
+  "phrases for the original subject. Do not answer the question. Return JSON with " +
   "terms only.";
 
 const VERIFY_PROMPT =
   "You classify numbered transcript memories against a question. Use the question " +
   "interpretation and search terms to understand intent, but treat the memories as the " +
-  "only evidence.\n" +
+  "only evidence. The original question is authoritative: interpretation and search " +
+  "terms may be imperfect, so reject any memory about a different subject than the " +
+  "question asks.\n" +
   "- direct: a memory states the requested answer or decision.\n" +
   "- related: a memory substantively discusses an adjacent topic or decision, but no " +
   "memory states the requested answer.\n" +
   "- unrelated: no substantive evidence.\n" +
   "A decision question is direct only when a memory states WHAT was decided. A memory " +
   "that asks the question, repeats it, discusses how to answer or test it, or " +
-  "says someone asked it is meta-discussion: never direct. The absence of a decision is " +
-  "not itself a decision unless a memory explicitly states that none was made. Treat " +
-  "a memory as related when it discusses options or decisions in the same broad topic, " +
-  "even if it does not use the exact object name from the question or the question has " +
-  "a misspelled/approximate term. For related, cite every memory with substantive " +
-  "adjacent content, not only the closest wording. Return evidence as 1-based memory " +
-  "numbers; use an empty list for unrelated. Give one short reason.";
+  "says someone asked it is meta-discussion: never direct. Memories that discuss the " +
+  "assistant, the knowledge base graph, querying, or testing the system are also " +
+  "meta-discussion: never direct evidence for the user's subject. The absence of a " +
+  "decision is not itself a decision unless a memory explicitly states that none was " +
+  "made. Treat a memory as related when it discusses options or decisions in the same " +
+  "broad topic, even if it does not use the exact object name from the question or the " +
+  "question has a misspelled/approximate term. For related, cite every memory with " +
+  "substantive adjacent content, not only the closest wording. Return evidence as " +
+  "1-based memory numbers; use an empty list for unrelated. Give one short reason.";
 
 const ANSWER_PROMPT =
   "You answer questions about the user's recorded conversations using only the numbered " +
@@ -699,11 +706,7 @@ export class HybridRetriever {
       log.warn("query expansion failed; continuing with the original wording");
       expansion = { interpretation: trimmed, terms: [] };
     }
-    const terms = dedupeTerms([
-      trimmed,
-      expansion.interpretation,
-      ...expansion.terms,
-    ]);
+    const terms = dedupeTerms([trimmed, ...expansion.terms]);
     log.debug(
       `expanded "${trimmed}" -> "${expansion.interpretation}" terms=[${terms.join(", ")}]`,
     );
@@ -765,10 +768,16 @@ export class HybridRetriever {
           `refined miss "${trimmed}" with terms=[${refinedTerms.join(", ")}]`,
         );
         activeExpansion = {
-          interpretation: `${trimmed} — related terms: ${refinedTerms.join(", ")}`,
-          terms: refinedTerms,
+          interpretation:
+            `${expansion.interpretation || trimmed} — also search: ` +
+            refinedTerms.join(", "),
+          terms: dedupeTerms([...expansion.terms, ...refinedTerms]),
         };
-        const retryTerms = dedupeTerms([trimmed, ...refinedTerms]);
+        const retryTerms = dedupeTerms([
+          trimmed,
+          ...expansion.terms,
+          ...refinedTerms,
+        ]);
         const retryExcerpts = this.selectExcerpts(
           retryTerms,
           await this.embedQuery(`${trimmed}\n${refinedTerms.join(" ")}`),
